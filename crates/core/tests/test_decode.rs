@@ -5,11 +5,11 @@ mod integration_tests {
     use heimdall_decoder::{DecodeArgs, DecodeArgsBuilder};
     use serde_json::Value;
 
-    fn encode_words(words: &[u8]) -> Vec<u8> {
-        words.iter().flat_map(|word| [0; 31].into_iter().chain([*word])).collect()
+    fn encode_words(words: &[u16]) -> Vec<u8> {
+        words.iter().flat_map(|word| [0; 30].into_iter().chain(word.to_be_bytes())).collect()
     }
 
-    async fn decode_raw_words(words: &[u8]) -> heimdall_decoder::DecodeResult {
+    async fn decode_raw_words(words: &[u16]) -> heimdall_decoder::DecodeResult {
         let hex = heimdall_common::utils::strings::encode_hex(&encode_words(words));
         let args = DecodeArgsBuilder::new()
             .target(format!("0xdeadbeef{hex}"))
@@ -56,6 +56,27 @@ mod integration_tests {
                 .collect();
             assert_eq!(encoded, encode_words(&words));
         }
+    }
+
+    #[tokio::test]
+    async fn raw_consecutive_ids_keep_their_array_and_following_argument() {
+        let mut ids = vec![32, 90];
+        ids.extend(13..=102);
+        let result = decode_raw_words(&ids).await;
+        assert_eq!(result.decoded.inputs, ["uint8[]"]);
+        let values = result.decoded.decoded_inputs.unwrap();
+        assert_eq!(values[0].abi_encode_params(), encode_words(&ids));
+
+        // Encode the same array followed by [[1, 2, 3], [4, 5]].
+        let rows = [32, 2, 64, 192, 3, 1, 2, 3, 2, 4, 5];
+        let mut tuple = vec![64, (2 + 1 + 90) * 32];
+        tuple.extend_from_slice(&ids[1..]);
+        tuple.extend_from_slice(&rows[1..]);
+        let result = decode_raw_words(&tuple).await;
+        assert_eq!(result.decoded.inputs, ["uint8[]", "uint8[][]"]);
+        let values = result.decoded.decoded_inputs.unwrap();
+        assert_eq!(values[0].abi_encode_params(), encode_words(&ids));
+        assert_eq!(values[1].abi_encode_params(), encode_words(&rows));
     }
 
     #[tokio::test]
