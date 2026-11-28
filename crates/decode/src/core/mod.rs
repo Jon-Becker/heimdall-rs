@@ -21,7 +21,7 @@ use crate::{
     interfaces::{DecodeArgs, DecodeResult},
     utils::{
         decode_multicall, format_multicall_trace, is_multicall_pattern, parse_deployment_bytecode,
-        try_decode, try_decode_dynamic_parameter,
+        try_decode, DynamicParameterInference,
     },
 };
 
@@ -187,11 +187,12 @@ pub async fn decode(mut args: DecodeArgs) -> Result<DecodeResult, Error> {
             // while calldata_words is not empty, iterate over itcar
             let mut i = 0;
             let mut covered_words = HashSet::new();
+            let mut inference = DynamicParameterInference::new(calldata_words.len());
             while covered_words.len() != calldata_words.len() {
                 let word = calldata_words[i].to_owned();
 
                 // check if the first word is abiencoded
-                if let Some(abi_encoded) = try_decode_dynamic_parameter(i, &calldata_words)? {
+                if let Some(abi_encoded) = inference.infer(i, &calldata_words)? {
                     let potential_type = to_type(&abi_encoded.ty);
                     potential_inputs.push(potential_type);
                     covered_words.extend(abi_encoded.coverages);

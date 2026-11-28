@@ -59,11 +59,55 @@ pub(crate) fn try_decode(
     Ok((result, params))
 }
 
-/// Finds the offsets of all ABI-encoded items in the given calldata.
-pub(crate) fn try_decode_dynamic_parameter(
+/// Limits work across all dynamic parameter guesses in a single raw decode.
+pub(crate) struct DynamicParameterInference {
+    speculative: Probe,
+    recovery: Probe,
+}
+
+struct Probe {
+    remaining: Option<usize>,
+    require_tail_offsets: bool,
+}
+
+impl DynamicParameterInference {
+    pub(crate) fn new(word_count: usize) -> Self {
+        // Both allowances are shared across all parameter guesses in this call.
+        let remaining = Some(word_count.saturating_mul(8));
+        Self {
+            speculative: Probe { remaining, require_tail_offsets: false },
+            recovery: Probe { remaining, require_tail_offsets: true },
+        }
+    }
+
+    pub(crate) fn infer(
+        &mut self,
+        parameter_index: usize,
+        calldata_words: &[Vec<u8>],
+    ) -> Result<Option<AbiEncoded>, Error> {
+        // Keep the existing interpretation whenever it finishes. If it runs out of work,
+        // retry this and later parameters using only plausible array element offsets.
+        for probe in [&mut self.speculative, &mut self.recovery] {
+            if probe.remaining.is_some() {
+                let candidate = infer_dynamic_parameter(parameter_index, calldata_words, probe, 0)?;
+                if probe.remaining.is_some() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn infer_dynamic_parameter(
     parameter_index: usize,
     calldata_words: &[Vec<u8>],
+    probe: &mut Probe,
+    depth: u8,
 ) -> Result<Option<AbiEncoded>, Error> {
+    if probe.remaining.is_none() {
+        return Ok(None);
+    }
     trace!(
         "calldata_words: {:#?}",
         calldata_words.iter().map(|w| encode_hex(w)).collect::<Vec<String>>()
@@ -103,7 +147,20 @@ pub(crate) fn try_decode_dynamic_parameter(
     // the array elements.
     let data_start_word_offset = word_offset + U256::from(1);
     let data_end_word_offset = data_start_word_offset + size;
-    if data_end_word_offset > U256::from(calldata_words.len()) {
+    let packed = data_end_word_offset > U256::from(calldata_words.len());
+    let size_in_words = size.to::<usize>();
+    let payload_words = if packed { size_in_words.div_ceil(32) } else { size_in_words };
+    if payload_words > calldata_words.len() - data_start_word_offset.to::<usize>() {
+        return Ok(None);
+    }
+    // Each disjoint array or packed payload consumes its own portion of calldata.
+    // Overlapping guesses spend the same allowance on every visit.
+    probe.remaining = probe.remaining.and_then(|words| words.checked_sub(payload_words));
+    if depth >= alloy::sol_types::abi::RECURSION_LIMIT || probe.remaining.is_none() {
+        probe.remaining = None;
+        return Ok(None);
+    }
+    if packed {
         try_decode_dynamic_parameter_bytes(
             parameter_index,
             calldata_words,
@@ -123,6 +180,8 @@ pub(crate) fn try_decode_dynamic_parameter(
             data_end_word_offset,
             size,
             coverages,
+            probe,
+            depth,
         )
     }
 }
@@ -220,6 +279,8 @@ fn try_decode_dynamic_parameter_array(
     data_end_word_offset: U256,
     size: U256,
     coverages: HashSet<usize>,
+    probe: &mut Probe,
+    depth: u8,
 ) -> Result<Option<AbiEncoded>, Error> {
     let mut coverages = coverages;
     trace!("parameter {}: '{}' may be an array", parameter_index, word);
@@ -256,18 +317,17 @@ fn try_decode_dynamic_parameter_array(
 
     // (4) get the potential type of the array elements. under the hood, this function:
     //     - iterates over each word in `data_words`
-    //     - checks if the word is a dynamic type by recursively calling
-    //       `try_decode_dynamic_parameter`
+    //     - checks if the word is a dynamic type by recursively calling `infer_dynamic_parameter`
     //         - if it is a dynamic type, we know the type of the array elements and can return it
     //         - if it is a static type, find the potential types that can represent each element in
     //           the array
     let potential_type = get_potential_type(
         data_words,
-        parameter_index,
-        calldata_words,
-        word,
+        &calldata_words[data_start_word_offset.to::<usize>()..],
         data_start_word_offset,
         &mut coverages,
+        probe,
+        depth,
     );
     let type_str = format!("{potential_type}[]");
     trace!("parameter {}: '{}' is {}", parameter_index, word, type_str);
@@ -348,30 +408,29 @@ fn try_decode_dynamic_parameter_string(
 /// Handle determining the most potential type of an abi-encoded item.
 fn get_potential_type(
     data_words: &[Vec<u8>],
-    parameter_index: usize,
     calldata_words: &[Vec<u8>],
-    word: U256,
     data_start_word_offset: U256,
     coverages: &mut HashSet<usize>,
+    probe: &mut Probe,
+    depth: u8,
 ) -> String {
+    // In an ABI array of dynamic elements, every element head points past all of the heads.
+    // Otherwise, offset-like integers are just scalar values in the recovery pass.
+    let try_nested = !probe.require_tail_offsets ||
+        (0..data_words.len()).all(|i| {
+            process_and_validate_word(i, calldata_words)
+                .is_ok_and(|(_, offset)| offset >= U256::from(data_words.len()))
+        });
     let (_, potential_type) = data_words
         .iter()
         .enumerate()
         .map(|(i, w)| {
-            // we need to get a slice of calldata_words from `data_start_word_offset` to the end
-            // of the calldata_words. this is because nested abi-encoded items
-            // reset the offsets of the words.
-            let data_words =
-                &calldata_words[data_start_word_offset.try_into().unwrap_or(usize::MAX)..];
-
-            // first, check if this word *could* be a nested abi-encoded item
-            trace!(
-                "parameter {}: '{}' checking for nested abi-encoded data",
-                parameter_index,
-                word
-            );
-            if let Ok(Some(nested_abi_encoded_param)) = try_decode_dynamic_parameter(i, data_words)
-            {
+            let nested = if try_nested {
+                infer_dynamic_parameter(i, calldata_words, probe, depth + 1).ok().flatten()
+            } else {
+                None
+            };
+            if let Some(nested_abi_encoded_param) = nested {
                 // we need to add data_start_word_offset to all the offsets in nested_coverages
                 // because they are relative to the start of the nested abi-encoded item.
                 let nested_coverages = nested_abi_encoded_param
@@ -458,7 +517,8 @@ mod tests {
             .collect::<Vec<_>>();
 
         for i in 0..calldata_words.len() {
-            let abi_encoded_params = try_decode_dynamic_parameter(i, &calldata_words)
+            let abi_encoded_params = DynamicParameterInference::new(calldata_words.len())
+                .infer(i, &calldata_words)
                 .expect("failed to decode dynamic parameter");
             let is_abi_encoded = abi_encoded_params.is_some();
             let coverages = abi_encoded_params.map(|p| p.coverages).unwrap_or_default();
@@ -514,7 +574,8 @@ mod tests {
             .collect::<Vec<_>>();
 
         for i in 0..calldata_words.len() {
-            let abi_encoded_params = try_decode_dynamic_parameter(i, &calldata_words)
+            let abi_encoded_params = DynamicParameterInference::new(calldata_words.len())
+                .infer(i, &calldata_words)
                 .expect("failed to decode dynamic parameter");
             let is_abi_encoded = abi_encoded_params.is_some();
             let coverages = abi_encoded_params.map(|p| p.coverages).unwrap_or_default();
@@ -582,7 +643,8 @@ mod tests {
             .collect::<Vec<_>>();
 
         for i in 0..calldata_words.len() {
-            let abi_encoded_params = try_decode_dynamic_parameter(i, &calldata_words)
+            let abi_encoded_params = DynamicParameterInference::new(calldata_words.len())
+                .infer(i, &calldata_words)
                 .expect("failed to decode dynamic parameter");
             let is_abi_encoded = abi_encoded_params.is_some();
             let coverages =
@@ -639,7 +701,8 @@ mod tests {
             .collect::<Vec<_>>();
 
         for i in 0..calldata_words.len() {
-            let abi_encoded_params = try_decode_dynamic_parameter(i, &calldata_words)
+            let abi_encoded_params = DynamicParameterInference::new(calldata_words.len())
+                .infer(i, &calldata_words)
                 .expect("failed to decode dynamic parameter");
             let is_abi_encoded = abi_encoded_params.is_some();
             let coverages =
