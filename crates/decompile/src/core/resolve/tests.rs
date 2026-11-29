@@ -13,9 +13,13 @@ use hashbrown::HashSet;
 use heimdall_common::ether::{signatures::ResolvedFunction, types::to_abi_string};
 
 fn signature(inputs: &[&str]) -> ResolvedFunction {
+    named_signature("candidate", inputs)
+}
+
+fn named_signature(name: &str, inputs: &[&str]) -> ResolvedFunction {
     ResolvedFunction {
-        name: "candidate".to_string(),
-        signature: format!("candidate({})", inputs.join(",")),
+        name: name.to_string(),
+        signature: format!("{name}({})", inputs.join(",")),
         // Resolver/cache metadata uses tuple placeholders, as ABI JSON does.
         inputs: inputs
             .iter()
@@ -49,6 +53,52 @@ fn matches(function: &AnalyzedFunction, inputs: &[&str]) -> bool {
 
 fn word_array() -> SolidityType {
     SolidityType::Array { element: Box::new(SolidityType::Uint(256)), length: None }
+}
+
+#[test]
+fn selector_collisions_cannot_append_unobserved_parameters() {
+    for (function, expected, collision) in [
+        (
+            observed(&[]),
+            named_signature("totalSupply", &[]),
+            named_signature("voting_var", &["address", "uint256", "int128", "int128"]),
+        ),
+        (
+            observed(&[(0, 20, None), (1, 20, None), (2, 32, None)]),
+            named_signature("transferFrom", &["address", "address", "uint256"]),
+            named_signature(
+                "func_chVsN",
+                &[
+                    "address", "address", "uint256", "address", "uint256", "uint256", "uint256",
+                    "bytes",
+                ],
+            ),
+        ),
+    ] {
+        assert!(match_parameters(vec![collision.clone()], &function).is_empty());
+        for candidates in
+            [vec![expected.clone(), collision.clone()], vec![collision.clone(), expected.clone()]]
+        {
+            assert_eq!(match_parameters(candidates, &function), vec![expected.clone()]);
+        }
+    }
+}
+
+#[test]
+fn layout_evidence_precedes_name_score_without_rejecting_partial_aggregates() {
+    let function = observed(&[(1, 32, None)]);
+    let smaller = named_signature("longerName", &["uint256[2]"]);
+    let larger = named_signature("x", &["uint256[3]"]);
+    let same_width = named_signature("y", &["uint256[2]"]);
+    let expected = vec![same_width.clone(), smaller.clone(), larger.clone()];
+    for candidates in [
+        vec![smaller.clone(), larger.clone(), same_width.clone()],
+        vec![same_width, larger, smaller],
+    ] {
+        assert_eq!(match_parameters(candidates, &function), expected);
+    }
+    assert!(matches(&function, &["uint256", "uint256"]));
+    assert!(!matches(&function, &["uint256[2]", "uint256"]));
 }
 
 #[test]

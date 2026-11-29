@@ -5,7 +5,7 @@ use crate::{
 use alloy::primitives::U256;
 use alloy_dyn_abi::DynSolType;
 use hashbrown::{HashMap, HashSet};
-use heimdall_common::ether::signatures::ResolvedFunction;
+use heimdall_common::ether::signatures::{score_signature, ResolvedFunction};
 use tracing::trace;
 
 /// A dynamic value occupies one offset word; static aggregates occupy their full inline head.
@@ -123,22 +123,38 @@ fn parameter_matches(frame: &CalldataFrame, ty: &DynSolType) -> bool {
     }
 }
 
-/// Match observed calldata words to candidate ABI layouts. Unread words provide no type evidence.
+/// Match observed calldata words, preferring layouts with fewer unobserved head words.
 pub(crate) fn match_parameters(
     resolved_functions: Vec<ResolvedFunction>,
     function: &AnalyzedFunction,
 ) -> Vec<ResolvedFunction> {
-    resolved_functions
+    let last_observed = function.arguments.keys().max().copied();
+    let mut matches: Vec<_> = resolved_functions
         .into_iter()
         .filter_map(|signature| {
             let layout = parameter_layout(&signature)?;
+            // Unread words within an aggregate or before a later read are compatible, but
+            // an entirely unobserved trailing parameter cannot justify extending the ABI.
+            match (layout.last(), last_observed) {
+                (None, None) => {}
+                (Some(last), Some(word)) if last.start <= word => {}
+                _ => return None,
+            }
             let matched = function.arguments.iter().all(|(word, frame)| {
                 observed_value(&layout, *word).is_some_and(|(ty, _)| parameter_matches(frame, ty))
             });
             trace!("signature '{}' matches observed calldata: {}", signature.signature, matched);
-            matched.then_some(signature)
+            let unobserved =
+                layout.last().map_or(0, |last| last.end).saturating_sub(function.arguments.len());
+            matched.then_some((unobserved, signature))
         })
-        .collect()
+        .collect();
+    matches.sort_by(|(a_words, a), (b_words, b)| {
+        a_words.cmp(b_words).then_with(|| {
+            score_signature(&b.signature, None).cmp(&score_signature(&a.signature, None))
+        })
+    });
+    matches.into_iter().map(|(_, signature)| signature).collect()
 }
 
 /// Convert word-indexed analysis into logical parameters after choosing a compatible signature.
