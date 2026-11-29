@@ -1,9 +1,9 @@
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use alloy::primitives::U256;
 use once_cell::sync::OnceCell;
 
-use crate::core::opcodes::opcode_name;
+use crate::core::opcodes::{opcode_name, PUSH32};
 
 /// A [`WrappedInput`] can contain either a raw [`U256`] value or a [`WrappedOpcode`].
 ///
@@ -42,6 +42,10 @@ pub struct WrappedOpcode {
     /// either raw values or the results of other operations.
     pub inputs: Vec<WrappedInput>,
 
+    /// One-based instruction that produced this folded literal; absent for actual PUSHes.
+    /// Origins beyond u32::MAX share a conservative identity rather than wrapping.
+    constant_folded_origin: Option<NonZeroU32>,
+
     /// Cached depth value, computed once on first access.
     ///
     /// This prevents repeated O(n) tree traversals, making depth() O(1) after
@@ -52,7 +56,21 @@ pub struct WrappedOpcode {
 impl WrappedOpcode {
     /// Creates a new WrappedOpcode with the given opcode and inputs.
     pub fn new(opcode: u8, inputs: Vec<WrappedInput>) -> Self {
-        Self { opcode, inputs, cached_depth: OnceCell::new() }
+        Self { opcode, inputs, constant_folded_origin: None, cached_depth: OnceCell::new() }
+    }
+
+    /// Stores a folded expression as a literal while retaining its computed origin.
+    pub(crate) fn folded_literal(value: U256, instruction: u128) -> Self {
+        let origin = u32::try_from(instruction).unwrap_or(u32::MAX).max(1);
+        Self {
+            constant_folded_origin: NonZeroU32::new(origin),
+            ..Self::new(PUSH32, vec![value.into()])
+        }
+    }
+
+    /// The producing instruction for a folded literal, rather than its changing value.
+    pub(crate) fn constant_folded_origin(&self) -> Option<NonZeroU32> {
+        self.constant_folded_origin
     }
 
     /// Returns the maximum recursion depth of its inputs.
@@ -75,6 +93,7 @@ impl Clone for WrappedOpcode {
         Self {
             opcode: self.opcode,
             inputs: self.inputs.clone(),
+            constant_folded_origin: self.constant_folded_origin,
             // Don't clone the cached depth - let it be recomputed if needed
             cached_depth: OnceCell::new(),
         }
@@ -83,6 +102,7 @@ impl Clone for WrappedOpcode {
 
 impl PartialEq for WrappedOpcode {
     fn eq(&self, other: &Self) -> bool {
+        // Provenance affects execution heuristics, not the represented expression.
         self.opcode == other.opcode && self.inputs == other.inputs
     }
 }
@@ -98,7 +118,7 @@ impl std::hash::Hash for WrappedOpcode {
 
 impl Default for WrappedOpcode {
     fn default() -> Self {
-        Self { opcode: 0, inputs: Vec::new(), cached_depth: OnceCell::new() }
+        Self::new(0, Vec::new())
     }
 }
 
@@ -164,5 +184,58 @@ impl From<WrappedOpcode> for WrappedInput {
     /// in an Arc for efficient sharing.
     fn from(val: WrappedOpcode) -> Self {
         WrappedInput::Opcode(Arc::new(val))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::hash_map::DefaultHasher,
+        hash::{Hash, Hasher},
+        mem::size_of,
+    };
+
+    use super::*;
+
+    #[test]
+    fn constant_provenance_preserves_layout_and_expression_identity() {
+        // Keep the pre-provenance layout as the comparison so this remains portable.
+        #[allow(dead_code)]
+        struct OriginalLayout {
+            opcode: u8,
+            inputs: Vec<WrappedInput>,
+            cached_depth: OnceCell<u32>,
+        }
+        eprintln!(
+            "WrappedOpcode bytes: before={}, after={}",
+            size_of::<OriginalLayout>(),
+            size_of::<WrappedOpcode>(),
+        );
+        assert_eq!(size_of::<WrappedOpcode>(), size_of::<OriginalLayout>());
+
+        let literal = WrappedOpcode::new(PUSH32, vec![U256::from(36).into()]);
+        let folded = WrappedOpcode::folded_literal(U256::from(36), 12);
+        assert_eq!(literal.constant_folded_origin(), None);
+        assert_eq!(folded.constant_folded_origin().map(NonZeroU32::get), Some(12));
+        assert_eq!(folded.clone().constant_folded_origin(), folded.constant_folded_origin());
+        assert_eq!(literal, folded);
+        assert_eq!(literal.depth(), folded.depth());
+        let hash = |operation: &WrappedOpcode| {
+            let mut hasher = DefaultHasher::new();
+            operation.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&literal), hash(&folded));
+        let different_origin = WrappedOpcode::folded_literal(U256::from(36), 13);
+        assert_eq!(folded, different_origin);
+        assert_eq!(hash(&folded), hash(&different_origin));
+    }
+
+    #[test]
+    fn folded_instruction_identity_saturates_without_aliasing_literal_pushes() {
+        for instruction in [u128::from(u32::MAX), u128::from(u32::MAX) + 1, u128::MAX] {
+            let operation = WrappedOpcode::folded_literal(U256::ZERO, instruction);
+            assert_eq!(operation.constant_folded_origin().map(NonZeroU32::get), Some(u32::MAX));
+        }
     }
 }

@@ -23,6 +23,9 @@ pub(crate) struct AnalyzedFunction {
     ///   - value : tuple of ({slot: U256, mask: usize}, potential_types)
     pub arguments: HashMap<usize, CalldataFrame>,
 
+    /// A calldata load was observed, including reads that are not aligned ABI heads.
+    pub has_calldata_loads: bool,
+
     /// memory structure:
     ///   - key : slot of the argument. I.E: slot 0 is CALLDATALOAD(4).
     ///   - value : tuple of ({value: U256, operation: WrappedOpcode})
@@ -78,11 +81,24 @@ pub(crate) struct CalldataFrame {
     pub arg_op: String,
     pub mask_size: usize,
     pub heuristics: HashSet<TypeHeuristic>,
+    /// Dynamic shape established by calldata length/bounds checks.
+    pub dynamic_type: Option<SolidityType>,
+    /// Exact parameter type from a compatible resolved signature, after head-word normalization.
+    pub resolved_type: Option<SolidityType>,
 }
 
 impl CalldataFrame {
     /// Get the potential types for the given argument
     pub(crate) fn potential_types(&self) -> Vec<SolidityType> {
+        if let Some(ty) = &self.resolved_type {
+            return vec![ty.clone()];
+        }
+        if let Some(ty) = &self.dynamic_type {
+            return match ty {
+                SolidityType::Bytes => vec![SolidityType::Bytes, SolidityType::String],
+                ty => vec![ty.clone()],
+            };
+        }
         // get all potential types that can fit in self.mask_size
         byte_size_to_type(self.mask_size).1.iter().map(|ty| SolidityType::parse(ty)).collect()
     }
@@ -91,6 +107,8 @@ impl CalldataFrame {
 #[derive(Debug, Clone, PartialEq, Hash, Eq)]
 pub(crate) enum TypeHeuristic {
     Numeric,
+    /// A signed cleanup or cast observed at this bit width; does not narrow the input itself.
+    Signed(u16),
     Bytes,
     Boolean,
 }
@@ -100,6 +118,7 @@ impl AnalyzedFunction {
         AnalyzedFunction {
             selector: if fallback { "00000000".to_string() } else { selector.to_string() },
             arguments: HashMap::new(),
+            has_calldata_loads: false,
             memory: HashMap::new(),
             returns: None,
             statements: Vec::new(),
@@ -142,7 +161,7 @@ impl AnalyzedFunction {
 
     /// Whether this is a constant or not
     pub(crate) fn is_constant(&self) -> bool {
-        self.pure && self.arguments.is_empty()
+        self.pure && self.arguments.is_empty() && !self.has_calldata_loads
     }
 
     /// Gets the inputs for a range of memory

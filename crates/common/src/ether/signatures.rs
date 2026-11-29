@@ -42,7 +42,11 @@ pub struct ResolvedFunction {
 impl ResolvedFunction {
     /// Returns the inputs of the function as a vector of [`DynSolType`]s.
     pub fn inputs(&self) -> Vec<DynSolType> {
-        parse_function_parameters(&self.signature).expect("invalid signature")
+        let parameters = &self.signature[self.signature.find('(').expect("invalid signature")..];
+        match DynSolType::parse(parameters).expect("invalid signature") {
+            DynSolType::Tuple(inputs) => inputs,
+            _ => panic!("invalid signature"),
+        }
     }
 
     /// A helper function to convert the struct into a JSON string.
@@ -552,8 +556,41 @@ mod tests {
             dyn_sol_types_to_strings, score_signature, ResolveSelector, ResolvedError,
             ResolvedFunction, ResolvedLog,
         },
-        types::parse_function_parameters,
+        types::{parse_function_parameters, to_abi_string},
     };
+
+    #[test]
+    fn resolved_function_inputs_preserve_canonical_tuple_dimensions() {
+        for input in ["(uint256,address)[2][3]", "(uint256,address)[2][]", "(address,bytes)[][]"] {
+            let input_type = alloy_dyn_abi::DynSolType::parse(input).unwrap();
+            let function = ResolvedFunction {
+                name: "candidate".to_string(),
+                signature: format!("candidate({input},bytes)"),
+                inputs: vec![to_abi_string(&input_type), "bytes".to_string()],
+                decoded_inputs: None,
+            };
+            assert_eq!(
+                function.inputs(),
+                vec![input_type, alloy_dyn_abi::DynSolType::Bytes],
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_function_inputs_validate_signature_boundaries() {
+        let mut function = ResolvedFunction {
+            name: "candidate".to_string(),
+            signature: "candidate()".to_string(),
+            inputs: Vec::new(),
+            decoded_inputs: None,
+        };
+        assert!(function.inputs().is_empty());
+        for malformed in ["candidate", "candidate(", "candidate(uint256", "candidate(uint256))"] {
+            function.signature = malformed.to_string();
+            assert!(std::panic::catch_unwind(|| function.inputs()).is_err(), "{malformed}");
+        }
+    }
 
     #[tokio::test]
     async fn resolve_function_signature_nominal() {
