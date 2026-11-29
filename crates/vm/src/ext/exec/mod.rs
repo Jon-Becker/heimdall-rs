@@ -25,16 +25,23 @@ use heimdall_common::utils::strings::decode_hex;
 use std::time::Instant;
 use tracing::{trace, warn};
 
+#[derive(Eq, Hash, PartialEq)]
+enum Continuation {
+    Literal(usize),
+    Computed(u32),
+}
+
 #[derive(Default)]
 struct DecoderProgress {
     jumpdests: Option<Vec<bool>>,
-    histories: HashMap<(JumpFrame, Vec<usize>), Vec<Stack>>,
+    histories: HashMap<(JumpFrame, Vec<Continuation>), Vec<Stack>>,
 }
 
 impl DecoderProgress {
     fn history(&mut self, vm: &VM, frame: &JumpFrame) -> &mut Vec<Stack> {
-        // Shared decoder calls carry literal return destinations on the stack. Separate
-        // callers must not look like iterations merely because their return PCs increase.
+        // Shared decoder callers carry return destinations on the stack. Computed values
+        // are identified by their producing instruction so an increasing loop counter
+        // cannot create a new context each time it happens to point at a JUMPDEST.
         // Decode boundaries lazily once so PUSH data cannot masquerade as a continuation.
         let jumpdests = self.jumpdests.get_or_insert_with(|| jumpdest_bitmap(&vm.bytecode));
         let continuations = vm
@@ -46,7 +53,13 @@ impl DecoderProgress {
                     return None;
                 }
                 let pc = usize::try_from(value.value).ok()?;
-                jumpdests.get(pc).copied().unwrap_or(false).then_some(pc)
+                if !jumpdests.get(pc).copied().unwrap_or(false) {
+                    return None;
+                }
+                Some(match value.operation.constant_folded_origin() {
+                    Some(origin) => Continuation::Computed(origin.get()),
+                    None => Continuation::Literal(pc),
+                })
             })
             .collect();
         let context = JumpFrame {
@@ -214,11 +227,14 @@ impl VM {
                     return Ok(None);
                 }
             };
-            let last_instruction = state.last_instruction.clone();
-
             // update vm_trace
             vm_trace.operations.push(state);
             vm_trace.gas_used = vm.gas_used;
+            let last_instruction = &vm_trace
+                .operations
+                .last()
+                .expect("just recorded the current state")
+                .last_instruction;
 
             // if we encounter a JUMP(I), create children taking both paths and break
             if last_instruction.opcode == 0x57 {
@@ -228,8 +244,6 @@ impl VM {
                     last_instruction.instruction
                 );
 
-                let jump_condition: Option<String> =
-                    last_instruction.input_operations.get(1).map(|op| op.solidify());
                 let jump_taken =
                     last_instruction.inputs.get(1).map(|op| !op.is_zero()).unwrap_or(true);
 
@@ -280,6 +294,8 @@ impl VM {
                 // perform heuristic checks on historical stacks
                 match handled_jumps.get_mut(&jump_frame) {
                     Some(historical_stacks) => {
+                        let jump_condition =
+                            last_instruction.input_operations.get(1).map(|op| op.solidify());
                         // for every stack that we have encountered for this jump, perform some
                         // heuristic checks to determine if this might be a loop
                         if historical_stacks.iter().any(|hist_stack| {

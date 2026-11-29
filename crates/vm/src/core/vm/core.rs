@@ -235,7 +235,7 @@ impl VM {
             .contains(&a.operation.opcode) &&
             (opcodes::PUSH0..=opcodes::PUSH32).contains(&b.operation.opcode)
         {
-            WrappedOpcode::new(opcodes::PUSH32, vec![WrappedInput::Raw(result)])
+            WrappedOpcode::folded_literal(result, self.instruction.saturating_sub(1))
         } else {
             operation
         };
@@ -251,7 +251,7 @@ impl VM {
     ) {
         let simplified_operation =
             if (opcodes::PUSH0..=opcodes::PUSH32).contains(&a.operation.opcode) {
-                WrappedOpcode::new(opcodes::PUSH32, vec![WrappedInput::Raw(result)])
+                WrappedOpcode::folded_literal(result, self.instruction.saturating_sub(1))
             } else {
                 operation
             };
@@ -270,7 +270,7 @@ impl VM {
             .contains(&a.operation.opcode) &&
             (opcodes::PUSH0..=opcodes::PUSH32).contains(&b.operation.opcode)
         {
-            WrappedOpcode::new(opcodes::PUSH32, vec![WrappedInput::Raw(result.into_raw())])
+            WrappedOpcode::folded_literal(result.into_raw(), self.instruction.saturating_sub(1))
         } else {
             operation
         };

@@ -41,22 +41,12 @@ pub(super) fn jump_stack_depth_less_than_max_stack_depth(
     current_jump_frame: &JumpFrame,
     handled_jumps: &HashMap<JumpFrame, Vec<Stack>>,
 ) -> bool {
-    // (1) get all keys that match current_jump_frame.pc and current_jump_frame.jumpdest
-    let matching_keys = handled_jumps
-        .keys()
-        .filter(|key| {
-            key.pc == current_jump_frame.pc &&
-                key.jumpdest == current_jump_frame.jumpdest &&
-                key.calldata_heads == current_jump_frame.calldata_heads
-        })
-        .collect::<Vec<&JumpFrame>>();
-
-    // (a) get the max stack_depth of all matching keys
-    let max_stack_depth = matching_keys.iter().map(|key| key.stack_depth).max().unwrap_or(0);
-
-    // (b) if the current stack depth is less than the max stack depth, we don't need to
-    // continue.
-    if current_jump_frame.stack_depth < max_stack_depth {
+    if handled_jumps.keys().any(|key| {
+        key.pc == current_jump_frame.pc &&
+            key.jumpdest == current_jump_frame.jumpdest &&
+            key.calldata_heads == current_jump_frame.calldata_heads &&
+            key.stack_depth > current_jump_frame.stack_depth
+    }) {
         trace!(
             "jump matches loop-detection heuristic: 'jump_stack_depth_less_than_max_stack_depth'"
         );
@@ -71,13 +61,22 @@ pub(super) fn jump_stack_depth_less_than_max_stack_depth(
 /// If the stack contains more than 16 of the same item (with the same sources), it is considered a
 /// loop.
 pub(super) fn stack_contains_too_many_of_the_same_item(stack: &Stack) -> bool {
-    if stack.size() > 16 && stack.stack.iter().any(|frame| {
-        let solidified_frame_source = frame.operation.solidify();
-        stack.stack.iter().filter(|f| f.operation.solidify() == solidified_frame_source).count() >=
-            16
-    }) {
-        trace!("jump matches loop-detection heuristic: 'stack_contains_too_many_of_the_same_item'",);
-        return true;
+    if stack.size() <= 16 {
+        return false;
+    }
+
+    // Render each source once. Different opcode trees can have the same rendered source,
+    // so structural opcode equality would change this heuristic's existing behavior.
+    let mut source_counts = HashMap::with_capacity(stack.size());
+    for frame in &stack.stack {
+        let count = source_counts.entry(frame.operation.solidify()).or_insert(0);
+        *count += 1;
+        if *count >= 16 {
+            trace!(
+                "jump matches loop-detection heuristic: 'stack_contains_too_many_of_the_same_item'"
+            );
+            return true;
+        }
     }
 
     false
@@ -320,4 +319,60 @@ fn is_consistently_alternating(values: &[U256]) -> bool {
 
     // Require at least 60% of triples to alternate
     alternating_triples as f64 / total_triples as f64 >= 0.6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::opcodes::{WrappedOpcode, PUSH1, PUSH32};
+
+    fn push(stack: &mut Stack, opcode: u8, value: u64) {
+        stack.push(U256::from(value), WrappedOpcode::new(opcode, vec![U256::from(value).into()]));
+    }
+
+    #[test]
+    fn repeated_sources_keep_the_existing_stack_and_count_thresholds() {
+        let mut stack = Stack::new();
+        for index in 0..16 {
+            push(&mut stack, if index % 2 == 0 { PUSH1 } else { PUSH32 }, 1);
+        }
+        // Equivalent rendered literals count together even with different PUSH widths.
+        assert!(!stack_contains_too_many_of_the_same_item(&stack));
+        push(&mut stack, PUSH1, 2);
+        assert!(stack_contains_too_many_of_the_same_item(&stack));
+
+        let mut stack = Stack::new();
+        for _ in 0..15 {
+            push(&mut stack, PUSH1, 1);
+        }
+        push(&mut stack, PUSH1, 2);
+        push(&mut stack, PUSH1, 3);
+        assert!(!stack_contains_too_many_of_the_same_item(&stack));
+    }
+
+    #[test]
+    fn decreasing_stack_depth_only_uses_matching_jump_and_calldata_context() {
+        let current = JumpFrame {
+            pc: 10,
+            jumpdest: U256::from(20),
+            stack_depth: 3,
+            jump_taken: true,
+            calldata_heads: vec![U256::from(4)],
+        };
+        for prior in [
+            current.clone(),
+            JumpFrame { stack_depth: 2, ..current.clone() },
+            JumpFrame { pc: 11, stack_depth: 4, ..current.clone() },
+            JumpFrame { jumpdest: U256::from(21), stack_depth: 4, ..current.clone() },
+            JumpFrame { calldata_heads: vec![U256::from(36)], stack_depth: 4, ..current.clone() },
+        ] {
+            let history = HashMap::from([(prior, Vec::new())]);
+            assert!(!jump_stack_depth_less_than_max_stack_depth(&current, &history));
+        }
+        let history = HashMap::from([(
+            JumpFrame { stack_depth: 4, jump_taken: false, ..current.clone() },
+            Vec::new(),
+        )]);
+        assert!(jump_stack_depth_less_than_max_stack_depth(&current, &history));
+    }
 }
