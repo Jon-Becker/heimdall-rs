@@ -1,0 +1,10 @@
+[
+  {"inputs":[{"internalType":"uint256[]","name":"values","type":"uint256[]"}],"name":"arrayLength","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"pure","type":"function"},
+  {"inputs":[{"internalType":"uint256[2]","name":"values","type":"uint256[2]"}],"name":"bothWords","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"pure","type":"function"},
+  {"inputs":[{"internalType":"bytes","name":"value","type":"bytes"}],"name":"bytesLength","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"pure","type":"function"},
+  {"inputs":[{"internalType":"uint256[2]","name":"values","type":"uint256[2]"}],"name":"f","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"pure","type":"function"},
+  {"inputs":[{"internalType":"address[2]","name":"values","type":"address[2]"}],"name":"firstAddress","outputs":[{"internalType":"address","name":"","type":"address"}],"stateMutability":"pure","type":"function"},
+  {"inputs":[{"internalType":"uint256[2]","name":"values","type":"uint256[2]"},{"internalType":"uint256","name":"marker","type":"uint256"}],"name":"followingScalar","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"pure","type":"function"},
+  {"inputs":[{"internalType":"uint256[2][2]","name":"values","type":"uint256[2][2]"}],"name":"lastNested","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"pure","type":"function"},
+  {"inputs":[{"internalType":"uint256","name":"marker","type":"uint256"},{"internalType":"uint256[2]","name":"values","type":"uint256[2]"}],"name":"leadingScalar","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"pure","type":"function"}
+]

@@ -1,213 +1,177 @@
 use crate::{
-    core::types::SolidityType,
+    core::{ir::Expr, types::SolidityType},
     interfaces::{AnalyzedFunction, CalldataFrame},
 };
+use alloy::primitives::U256;
 use alloy_dyn_abi::DynSolType;
+use hashbrown::{HashMap, HashSet};
 use heimdall_common::ether::signatures::ResolvedFunction;
 use tracing::trace;
 
-/// Dynamic array bounds establish a word-sized element head, not its semantic type.
-fn has_single_word_head(ty: &DynSolType) -> bool {
+/// A dynamic value occupies one offset word; static aggregates occupy their full inline head.
+fn head_words(ty: &DynSolType) -> Option<usize> {
     if ty.is_dynamic() {
-        return true;
+        return Some(1);
     }
     match ty {
-        DynSolType::FixedArray(element, 1) => has_single_word_head(element),
-        DynSolType::Tuple(elements) if elements.len() == 1 => has_single_word_head(&elements[0]),
-        DynSolType::FixedArray(..) | DynSolType::Tuple(..) => false,
-        _ => true,
+        DynSolType::FixedArray(element, length) => head_words(element)?.checked_mul(*length),
+        DynSolType::Tuple(elements) => elements
+            .iter()
+            .try_fold(0usize, |words, element| words.checked_add(head_words(element)?)),
+        _ => Some(1),
     }
 }
 
-fn parameter_matches(frame: &CalldataFrame, input: &str) -> bool {
-    if matches!(frame.dynamic_type, Some(SolidityType::Array { length: None, .. })) {
-        return matches!(
-            DynSolType::parse(input),
-            Ok(DynSolType::Array(element)) if has_single_word_head(&element)
-        );
+struct Parameter {
+    start: usize,
+    end: usize,
+    ty: DynSolType,
+}
+
+fn parameter_layout(signature: &ResolvedFunction) -> Option<Vec<Parameter>> {
+    let mut start = 0usize;
+    signature
+        .inputs
+        .iter()
+        .map(|input| {
+            let ty = DynSolType::parse(input).ok()?;
+            let words = head_words(&ty)?;
+            let end = start.checked_add(words)?;
+            // Empty aggregates have no observable ABI word and cannot explain a calldata load.
+            if words == 0 {
+                return None;
+            }
+            let parameter = Parameter { start, end, ty };
+            start = end;
+            Some(parameter)
+        })
+        .collect()
+}
+
+/// Locate one observed word without expanding arrays (whose lengths may be untrusted).
+fn head_value(ty: &DynSolType, word: usize, expr: Expr) -> Option<(&DynSolType, Expr)> {
+    if ty.is_dynamic() {
+        return (word == 0).then_some((ty, expr));
     }
-    let input_type = SolidityType::parse(input);
-    let mut candidate = &input_type;
-    if frame.dynamic_type.is_none() {
-        // A singleton static array occupies the same head word as its scalar element.
-        while let SolidityType::Array { element, length: Some(1) } = candidate {
-            candidate = element;
+    match ty {
+        DynSolType::FixedArray(element, length) => {
+            let width = head_words(element)?;
+            let index = word.checked_div(width)?;
+            if index >= *length {
+                return None;
+            }
+            head_value(
+                element,
+                word % width,
+                Expr::Index {
+                    base: Box::new(expr),
+                    index: Box::new(Expr::Literal(U256::from(index))),
+                },
+            )
         }
+        DynSolType::Tuple(elements) => {
+            let mut remaining = word;
+            for (index, element) in elements.iter().enumerate() {
+                let width = head_words(element)?;
+                if remaining < width {
+                    return head_value(
+                        element,
+                        remaining,
+                        Expr::Member { base: Box::new(expr), member: format!("component{index}") },
+                    );
+                }
+                remaining = remaining.checked_sub(width)?;
+            }
+            None
+        }
+        _ => (word == 0).then_some((ty, expr)),
     }
-    frame.potential_types().contains(candidate)
 }
 
-/// Given a list of potential [`ResolvedFunction`]s and a [`Snapshot`], return a list of
-/// [`ResolvedFunction`]s (that is, resolved signatures that were found on a 4byte directory) that
-/// match the parameters found during symbolic execution for said [`Snapshot`].
+fn observed_value(layout: &[Parameter], word: usize) -> Option<(&DynSolType, Expr)> {
+    let (index, parameter) = layout
+        .iter()
+        .enumerate()
+        .find(|(_, parameter)| parameter.start <= word && word < parameter.end)?;
+    head_value(&parameter.ty, word - parameter.start, Expr::identifier(format!("arg{index}")))
+}
+
+fn parameter_matches(frame: &CalldataFrame, ty: &DynSolType) -> bool {
+    match &frame.dynamic_type {
+        Some(SolidityType::Bytes) => matches!(ty, DynSolType::Bytes | DynSolType::String),
+        Some(SolidityType::Array { length: None, .. }) => {
+            matches!(ty, DynSolType::Array(element) if head_words(element) == Some(1))
+        }
+        Some(dynamic_type) => *dynamic_type == SolidityType::parse(&ty.to_string()),
+        // An unclassified full-width head may be an offset whose decoder was optimized away.
+        // A narrower mask is incompatible with a standard ABI offset word.
+        None if ty.is_dynamic() => frame.mask_size == 32,
+        None => frame.potential_types().contains(&SolidityType::parse(&ty.to_string())),
+    }
+}
+
+/// Match observed calldata words to candidate ABI layouts. Unread words provide no type evidence.
 pub(crate) fn match_parameters(
     resolved_functions: Vec<ResolvedFunction>,
     function: &AnalyzedFunction,
 ) -> Vec<ResolvedFunction> {
-    let mut matched_functions: Vec<ResolvedFunction> = Vec::new();
-    for mut resolved_function in resolved_functions {
-        trace!(
-            "checking function {} against Unresolved_0x{}({})",
-            &resolved_function.signature,
-            &function.selector,
-            &function
-                .arguments
-                .values()
-                .map(|f| f
-                    .potential_types()
-                    .first()
-                    .cloned()
-                    .unwrap_or(SolidityType::FixedBytes(32))
-                    .to_string())
-                .collect::<Vec<String>>()
-                .join(",")
-        );
-        // skip checking if length of parameters list is less than the resolved functions inputs
-        resolved_function.inputs.retain(|x| !x.is_empty());
-        if resolved_function.inputs.len() < function.arguments.len() {
-            continue;
-        }
-        let mut matched = true;
+    resolved_functions
+        .into_iter()
+        .filter_map(|mut signature| {
+            signature.inputs.retain(|input| !input.is_empty());
+            let layout = parameter_layout(&signature)?;
+            let matched = function.arguments.iter().all(|(word, frame)| {
+                observed_value(&layout, *word).is_some_and(|(ty, _)| parameter_matches(frame, ty))
+            });
+            trace!("signature '{}' matches observed calldata: {}", signature.signature, matched);
+            matched.then_some(signature)
+        })
+        .collect()
+}
 
-        // check each parameter type against a list of potential types
-        for (index, input) in resolved_function.inputs.iter().enumerate() {
-            trace!("    checking for parameter {} with type {}", &index.to_string(), &input);
-            match function.arguments.get(&index) {
-                Some(f) => {
-                    if !parameter_matches(f, input) {
-                        matched = false;
-                        trace!(
-                            "        parameter {} does not match type {} for function {}({})",
-                            &index.to_string(),
-                            &input,
-                            &resolved_function.name,
-                            &resolved_function.inputs.join(",")
-                        );
-                        break;
-                    }
-                }
-                None => {
-                    // parameter not found
-                    matched = false;
-                    trace!(
-                        "        parameter {} not found for function {}({})",
-                        &index.to_string(),
-                        &resolved_function.name,
-                        &resolved_function.inputs.join(",")
-                    );
-                    break;
+/// Convert word-indexed analysis into logical parameters after choosing a compatible signature.
+pub(crate) fn apply_resolved_signature(
+    function: &mut AnalyzedFunction,
+    signature: ResolvedFunction,
+) {
+    let Some(layout) = parameter_layout(&signature) else {
+        return;
+    };
+    let replacements: HashMap<_, _> = function
+        .arguments
+        .keys()
+        .filter_map(|word| {
+            observed_value(&layout, *word).map(|(_, expr)| (format!("arg{word}"), expr))
+        })
+        .collect();
+    for statement in &mut function.statements {
+        // The visitor is postorder: inserted arg identifiers must not be remapped a second time.
+        statement.visit_exprs_mut(&mut |expr| {
+            if let Expr::Identifier(name) = expr {
+                if let Some(replacement) = replacements.get(name) {
+                    *expr = replacement.clone();
                 }
             }
-        }
-
-        trace!("    matched: {}", &matched.to_string());
-        if matched {
-            matched_functions.push(resolved_function);
-        }
+        });
     }
-
-    matched_functions
+    function.arguments = layout
+        .into_iter()
+        .enumerate()
+        .map(|(index, parameter)| {
+            let mut frame =
+                function.arguments.get(&parameter.start).cloned().unwrap_or(CalldataFrame {
+                    arg_op: String::new(),
+                    mask_size: 32,
+                    heuristics: HashSet::new(),
+                    dynamic_type: None,
+                    resolved_type: None,
+                });
+            frame.resolved_type = Some(SolidityType::parse(&parameter.ty.to_string()));
+            (index, frame)
+        })
+        .collect();
+    function.resolved_function = Some(signature);
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use hashbrown::HashSet;
-
-    fn matching_types(dynamic_type: Option<SolidityType>, candidates: &[&str]) -> Vec<String> {
-        let mut function = AnalyzedFunction::new("12345678", false);
-        function.arguments.insert(
-            0,
-            CalldataFrame {
-                arg_op: "4".to_string(),
-                mask_size: 32,
-                heuristics: HashSet::new(),
-                dynamic_type,
-            },
-        );
-        let candidates = candidates
-            .iter()
-            .map(|input| ResolvedFunction {
-                name: "candidate".to_string(),
-                signature: format!("candidate({input})"),
-                inputs: vec![input.to_string()],
-                decoded_inputs: None,
-            })
-            .collect();
-        match_parameters(candidates, &function)
-            .into_iter()
-            .map(|function| function.inputs[0].clone())
-            .collect()
-    }
-
-    #[test]
-    fn scalar_arguments_do_not_match_array_signatures() {
-        assert_eq!(
-            matching_types(None, &["uint256[]", "uint256[2]", "bytes", "uint256"]),
-            vec!["uint256"]
-        );
-    }
-
-    #[test]
-    fn singleton_static_arrays_match_their_scalar_element() {
-        for (mask_size, element) in [(32, "uint256"), (20, "address")] {
-            let frame = CalldataFrame {
-                arg_op: "4".to_string(),
-                mask_size,
-                heuristics: HashSet::new(),
-                dynamic_type: None,
-            };
-            assert!(parameter_matches(&frame, &format!("{element}[1]")));
-            assert!(parameter_matches(&frame, &format!("{element}[1][1]")));
-            assert!(!parameter_matches(&frame, &format!("{element}[2]")));
-            assert!(!parameter_matches(&frame, "bytes[1]"));
-            assert!(!parameter_matches(&frame, "uint256[][1]"));
-        }
-        assert!(!parameter_matches(
-            &CalldataFrame {
-                arg_op: "4".to_string(),
-                mask_size: 32,
-                heuristics: HashSet::new(),
-                dynamic_type: None,
-            },
-            "address[1]",
-        ));
-    }
-
-    #[test]
-    fn byte_lengths_match_bytes_or_string_but_not_word_arrays() {
-        assert_eq!(
-            matching_types(
-                Some(SolidityType::Bytes),
-                &["bytes", "string", "uint256[]", "bytes32", "uint256"],
-            ),
-            vec!["bytes", "string"]
-        );
-    }
-
-    #[test]
-    fn word_array_lengths_preserve_unknown_element_types() {
-        assert_eq!(
-            matching_types(
-                Some(SolidityType::Array {
-                    element: Box::new(SolidityType::Uint(256)),
-                    length: None,
-                }),
-                &[
-                    "uint256[]",
-                    "address[]",
-                    "uint256[][]",
-                    "string[]",
-                    "uint256[1][]",
-                    "uint256[2][]",
-                    "uint256[2]",
-                    "string[2]",
-                    "bytes",
-                    "string",
-                    "uint256",
-                ],
-            ),
-            vec!["uint256[]", "address[]", "uint256[][]", "string[]", "uint256[1][]"]
-        );
-    }
-}
+mod tests;

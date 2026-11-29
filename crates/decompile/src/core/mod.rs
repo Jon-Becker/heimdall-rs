@@ -38,7 +38,7 @@ use crate::{
             source::{build_source, StorageVariable},
         },
         postprocess::PostprocessOrchestrator,
-        resolve::match_parameters,
+        resolve::{apply_resolved_signature, match_parameters},
     },
     error::Error,
     interfaces::{sort_analyzed_functions, AnalyzedFunction, DecompilerArgs},
@@ -337,7 +337,9 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
             b_score.cmp(&a_score)
         });
 
-        f.resolved_function = matched_resolved_functions.first().cloned();
+        if let Some(signature) = matched_resolved_functions.into_iter().next() {
+            apply_resolved_signature(f, signature);
+        }
         debug!(
             "using signature '{}' for '{}'",
             f.resolved_function.as_ref().map(|r| &r.signature).unwrap_or(&String::new()),

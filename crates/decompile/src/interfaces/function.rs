@@ -80,11 +80,16 @@ pub(crate) struct CalldataFrame {
     pub heuristics: HashSet<TypeHeuristic>,
     /// Dynamic shape established by calldata length/bounds checks.
     pub dynamic_type: Option<SolidityType>,
+    /// Exact parameter type from a compatible resolved signature, after head-word normalization.
+    pub resolved_type: Option<SolidityType>,
 }
 
 impl CalldataFrame {
     /// Get the potential types for the given argument
     pub(crate) fn potential_types(&self) -> Vec<SolidityType> {
+        if let Some(ty) = &self.resolved_type {
+            return vec![ty.clone()];
+        }
         if let Some(ty) = &self.dynamic_type {
             return match ty {
                 SolidityType::Bytes => vec![SolidityType::Bytes, SolidityType::String],

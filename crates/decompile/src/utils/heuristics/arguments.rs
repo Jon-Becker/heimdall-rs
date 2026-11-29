@@ -39,6 +39,7 @@ pub(crate) fn argument_heuristic<'a>(
                         mask_size: 32,
                         heuristics: HashSet::new(),
                         dynamic_type: None,
+                        resolved_type: None,
                     });
                 }
             }
