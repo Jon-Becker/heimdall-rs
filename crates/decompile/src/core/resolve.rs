@@ -1,6 +1,6 @@
 use crate::{
     core::{ir::Expr, types::SolidityType},
-    interfaces::{AnalyzedFunction, CalldataFrame},
+    interfaces::{AnalyzedFunction, CalldataFrame, TypeHeuristic},
 };
 use alloy::primitives::U256;
 use alloy_dyn_abi::DynSolType;
@@ -29,12 +29,16 @@ struct Parameter {
 }
 
 fn parameter_layout(signature: &ResolvedFunction) -> Option<Vec<Parameter>> {
+    // The separate input metadata uses ABI JSON names ("tuple[]"), which omit
+    // components. The canonical signature retains the complete parameter layout.
+    let parameters = signature.signature.get(signature.signature.find('(')?..)?;
+    let DynSolType::Tuple(inputs) = DynSolType::parse(parameters).ok()? else {
+        return None;
+    };
     let mut start = 0usize;
-    signature
-        .inputs
-        .iter()
-        .map(|input| {
-            let ty = DynSolType::parse(input).ok()?;
+    inputs
+        .into_iter()
+        .map(|ty| {
             let words = head_words(&ty)?;
             let end = start.checked_add(words)?;
             // Empty aggregates have no observable ABI word and cannot explain a calldata load.
@@ -106,7 +110,16 @@ fn parameter_matches(frame: &CalldataFrame, ty: &DynSolType) -> bool {
         // An unclassified full-width head may be an offset whose decoder was optimized away.
         // A narrower mask is incompatible with a standard ABI offset word.
         None if ty.is_dynamic() => frame.mask_size == 32,
-        None => frame.potential_types().contains(&SolidityType::parse(&ty.to_string())),
+        None if matches!(ty, DynSolType::Bool) && frame.mask_size == 32 => {
+            frame.heuristics.contains(&TypeHeuristic::Boolean)
+        }
+        // An external function pointer has the same ABI word representation as bytes24.
+        None if matches!(ty, DynSolType::Function) => frame.mask_size == 24,
+        None => {
+            frame.potential_types().contains(&SolidityType::parse(&ty.to_string())) ||
+                matches!(ty, DynSolType::Int(width) if frame.mask_size == 32 &&
+                    frame.heuristics.contains(&TypeHeuristic::Signed(*width as u16)))
+        }
     }
 }
 
@@ -117,8 +130,7 @@ pub(crate) fn match_parameters(
 ) -> Vec<ResolvedFunction> {
     resolved_functions
         .into_iter()
-        .filter_map(|mut signature| {
-            signature.inputs.retain(|input| !input.is_empty());
+        .filter_map(|signature| {
             let layout = parameter_layout(&signature)?;
             let matched = function.arguments.iter().all(|(word, frame)| {
                 observed_value(&layout, *word).is_some_and(|(ty, _)| parameter_matches(frame, ty))

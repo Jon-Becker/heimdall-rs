@@ -23,6 +23,9 @@ pub(crate) struct AnalyzedFunction {
     ///   - value : tuple of ({slot: U256, mask: usize}, potential_types)
     pub arguments: HashMap<usize, CalldataFrame>,
 
+    /// A calldata load was observed, including reads that are not aligned ABI heads.
+    pub has_calldata_loads: bool,
+
     /// memory structure:
     ///   - key : slot of the argument. I.E: slot 0 is CALLDATALOAD(4).
     ///   - value : tuple of ({value: U256, operation: WrappedOpcode})
@@ -104,6 +107,8 @@ impl CalldataFrame {
 #[derive(Debug, Clone, PartialEq, Hash, Eq)]
 pub(crate) enum TypeHeuristic {
     Numeric,
+    /// A signed cleanup or cast observed at this bit width; does not narrow the input itself.
+    Signed(u16),
     Bytes,
     Boolean,
 }
@@ -113,6 +118,7 @@ impl AnalyzedFunction {
         AnalyzedFunction {
             selector: if fallback { "00000000".to_string() } else { selector.to_string() },
             arguments: HashMap::new(),
+            has_calldata_loads: false,
             memory: HashMap::new(),
             returns: None,
             statements: Vec::new(),
@@ -155,7 +161,7 @@ impl AnalyzedFunction {
 
     /// Whether this is a constant or not
     pub(crate) fn is_constant(&self) -> bool {
-        self.pure && self.arguments.is_empty()
+        self.pure && self.arguments.is_empty() && !self.has_calldata_loads
     }
 
     /// Gets the inputs for a range of memory

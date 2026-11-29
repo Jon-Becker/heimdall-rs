@@ -1,6 +1,7 @@
-//! Resolved-signature regressions for static arrays spanning multiple calldata head words.
+//! Resolved-signature regressions for arrays and tuples spanning multiple calldata head words.
 
-use alloy_json_abi::JsonAbi;
+use alloy_dyn_abi::DynSolType;
+use alloy_json_abi::{JsonAbi, StateMutability};
 use heimdall_cache::{read_cache, store_cache};
 use heimdall_common::ether::signatures::ResolvedFunction;
 use heimdall_decompiler::{decompile, DecompilerArgsBuilder, HardFork};
@@ -90,14 +91,29 @@ async fn resolved_signatures_preserve_static_array_layout_and_unused_elements() 
             actual_signatures, expected_signatures,
             "resolved signatures changed (include_solidity={include_solidity})"
         );
+        assert_eq!(
+            result
+                .abi
+                .functions()
+                .find(|function| function.name == "unalignedWord")
+                .unwrap()
+                .state_mutability,
+            StateMutability::Pure,
+            "reading calldata does not make a function impure"
+        );
         if include_solidity {
             let source = result.source.expect("missing Solidity source");
             for function in expected.functions() {
-                let parameters = function
-                    .inputs
+                let signature = function.signature();
+                let DynSolType::Tuple(inputs) =
+                    DynSolType::parse(&signature[signature.find('(').unwrap()..]).unwrap()
+                else {
+                    panic!("expected canonical function parameters");
+                };
+                let parameters = inputs
                     .iter()
                     .enumerate()
-                    .map(|(index, parameter)| format!("{} arg{index}", parameter.ty))
+                    .map(|(index, parameter)| format!("{parameter} arg{index}"))
                     .collect::<Vec<_>>()
                     .join(", ");
                 let header = format!("function {}({parameters})", function.name);
@@ -109,10 +125,20 @@ async fn resolved_signatures_preserve_static_array_layout_and_unused_elements() 
             for (name, references, unexpected) in [
                 ("f", vec!["arg0[0]"], "arg1"),
                 ("firstAddress", vec!["arg0[0]"], "arg1"),
+                ("firstBool", vec!["arg0[0]"], "arg1"),
+                ("firstSigned", vec!["arg0[0]"], "arg1"),
+                ("cast", vec!["arg0"], "arg0["),
+                ("unalignedWord", vec!["msg.data[0x05]"], "arg"),
+                ("firstFunction", vec!["arg0[0]"], "arg1"),
                 ("bothWords", vec!["arg0[0]", "arg0[0x01]"], "arg1"),
                 ("followingScalar", vec!["arg0[0]", "arg1"], "arg2"),
                 ("leadingScalar", vec!["arg0", "arg1[0x01]"], "arg2"),
                 ("lastNested", vec!["arg0[0x01][0x01]"], "arg3"),
+                ("tupleComponents", vec!["arg0.component0", "arg0.component1"], "arg1"),
+                ("lastTuple", vec!["arg0[0x02][0x01].component1"], "arg11"),
+                ("dynamicTuple", vec!["arg0"], "arg1"),
+                ("tupleArrayLength", vec!["arg0"], "arg1"),
+                ("nestedTupleArrayLength", vec!["arg0"], "arg1"),
             ] {
                 let body = function_body(&source, name);
                 for reference in references {

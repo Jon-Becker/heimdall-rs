@@ -15,7 +15,7 @@ fn constant(input: &WrappedInput) -> Option<U256> {
     }
 }
 
-fn constant_op(op: &WrappedOpcode) -> Option<U256> {
+pub(super) fn constant_op(op: &WrappedOpcode) -> Option<U256> {
     match op.opcode {
         opcodes::PUSH0 => Some(U256::ZERO),
         opcodes::PUSH1..=opcodes::PUSH32 => constant(op.inputs.first()?),

@@ -29,6 +29,7 @@ pub(crate) fn argument_heuristic<'a>(
         match state.last_instruction.opcode {
             // CALLDATALOAD
             0x35 => {
+                function.has_calldata_loads = true;
                 // Concrete symbolic-execution calldata is zero-filled. Only a constant,
                 // aligned head offset denotes a new argument; tail reads belong to that head.
                 if let Some(arg_index) =
@@ -73,6 +74,37 @@ pub(crate) fn argument_heuristic<'a>(
                         );
 
                         frame.mask_size = mask_size_bytes;
+                    }
+                }
+            }
+
+            // SIGNEXTEND may clean a decoded signed integer or cast a wider input in the body.
+            0x0b => {
+                if let Some(calldataload) = state
+                    .last_instruction
+                    .input_operations
+                    .get(1)
+                    .filter(|operation| operation.opcode == CALLDATALOAD)
+                {
+                    if let Some(offset) = calldataload.inputs.first() {
+                        let arg_op = offset.to_string();
+                        if let Some(frame) =
+                            function.arguments.values_mut().find(|frame| frame.arg_op == arg_op)
+                        {
+                            frame.heuristics.insert(TypeHeuristic::Numeric);
+                            if let Some(width) = state
+                                .last_instruction
+                                .input_operations
+                                .first()
+                                .and_then(super::calldata::constant_op)
+                                .and_then(|width| usize::try_from(width).ok())
+                                .filter(|width| *width < 32)
+                            {
+                                frame
+                                    .heuristics
+                                    .insert(TypeHeuristic::Signed(((width + 1) * 8) as u16));
+                            }
+                        }
                     }
                 }
             }
@@ -196,7 +228,7 @@ pub(crate) fn argument_heuristic<'a>(
             }
 
             // integer type heuristics
-            0x02 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0b | 0x10 | 0x11 | 0x12 | 0x13 => {
+            0x02 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x10 | 0x11 | 0x12 | 0x13 => {
                 // check if this instruction is operating on a known argument.
                 // if it is, add 'integer' to the list of heuristics
                 if let Some((arg_index, frame)) =
@@ -278,4 +310,65 @@ pub(crate) fn argument_heuristic<'a>(
 
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::Address;
+    use heimdall_vm::core::{opcodes, vm::VM};
+
+    async fn analyze_signextend(width_program: &[u8]) -> AnalyzedFunction {
+        let mut bytecode = vec![opcodes::PUSH1, 4, opcodes::CALLDATALOAD];
+        bytecode.extend_from_slice(width_program);
+        bytecode.extend_from_slice(&[opcodes::SIGNEXTEND, opcodes::STOP]);
+        let mut vm =
+            VM::new(&bytecode, &[], Address::ZERO, Address::ZERO, Address::ZERO, 0, 1_000_000);
+        let mut function = AnalyzedFunction::new("12345678", false);
+        let mut analyzer_state = AnalyzerState {
+            analyzer_type: AnalyzerType::Abi,
+            skip_resolving: true,
+            memory_reads: Vec::new(),
+        };
+        while vm.exitcode == 255 {
+            let state = vm.step().unwrap();
+            argument_heuristic(&mut function, &state, &mut analyzer_state).await.unwrap();
+        }
+        function
+    }
+
+    #[tokio::test]
+    async fn signextend_adds_only_statically_proven_signed_hints() {
+        for (index, expected_bits) in [(0, Some(8)), (15, Some(128)), (31, Some(256)), (32, None)] {
+            let function = analyze_signextend(&[opcodes::PUSH1, index]).await;
+            let frame = &function.arguments[&0];
+            assert_eq!(frame.mask_size, 32);
+            let signed: Vec<_> =
+                frame
+                    .heuristics
+                    .iter()
+                    .filter_map(|hint| {
+                        if let TypeHeuristic::Signed(bits) = hint {
+                            Some(*bits)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+            assert_eq!(signed, expected_bits.into_iter().collect::<Vec<_>>());
+        }
+        let function = analyze_signextend(&[opcodes::PUSH0]).await;
+        assert_eq!(function.arguments[&0].mask_size, 32);
+        assert!(function.arguments[&0].heuristics.contains(&TypeHeuristic::Signed(8)));
+        assert!(function.arguments[&0].potential_types().contains(&SolidityType::Int(256)));
+
+        // Empty execution calldata makes the width numerically zero, but it remains symbolic.
+        let function = analyze_signextend(&[opcodes::PUSH1, 36, opcodes::CALLDATALOAD]).await;
+        assert_eq!(function.arguments[&0].mask_size, 32);
+        assert_eq!(function.arguments[&1].mask_size, 32);
+        assert!(!function.arguments[&0]
+            .heuristics
+            .iter()
+            .any(|hint| matches!(hint, TypeHeuristic::Signed(_))));
+    }
 }
