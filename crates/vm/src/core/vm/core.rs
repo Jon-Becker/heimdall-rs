@@ -674,7 +674,8 @@ impl VM {
     /// ```
     pub fn execute(&mut self) -> Result<ExecutionResult> {
         while self.bytecode.len() >= self.instruction as usize {
-            self.step()?;
+            // Concrete execution consumes the instruction's effects, not a state snapshot.
+            self._step()?;
 
             if self.exitcode != 255 || !self.returndata.is_empty() {
                 break;
