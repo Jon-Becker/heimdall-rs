@@ -34,15 +34,91 @@ impl JumpFrame {
 /// loop iterations when the calldata head supplying the tail pointer has changed. Keep that
 /// identity stable as element indices or nested tail offsets change within a single argument.
 fn calldata_heads(condition: &WrappedOpcode) -> Vec<U256> {
-    let mut heads = Vec::new();
-    let mut pending = vec![(condition, false)];
-    let mut visited = HashSet::new();
-    let mut checks_calldata_size = false;
+    // Most branch conditions are small and have no dynamic calldata dependency. Keep their
+    // traversal on the stack; large expression DAGs retain the hash-based deduplication below.
+    const INLINE_NODES: usize = 32;
+    let mut pending = [(condition, false); INLINE_NODES];
+    let mut pending_len = 1;
+    let mut visited = [(condition as *const WrappedOpcode, false); INLINE_NODES];
+    let mut visited_len = 0;
+    let mut scan = HeadScan::default();
+    while pending_len > 0 {
+        pending_len -= 1;
+        let (operation, indirect) = pending[pending_len];
+        let identity = (operation as *const WrappedOpcode, indirect);
+        if visited[..visited_len].contains(&identity) {
+            continue;
+        }
+        if visited_len == INLINE_NODES {
+            let mut pending = pending[..pending_len].to_vec();
+            pending.push((operation, indirect));
+            return scan_large(pending, visited[..visited_len].iter().copied().collect(), scan);
+        }
+        visited[visited_len] = identity;
+        visited_len += 1;
+        scan.observe(operation, indirect);
+        for (index, input) in operation.inputs.iter().enumerate() {
+            if let WrappedInput::Opcode(input) = input {
+                // Leaf operations cannot contain a tail pointer. CALLDATASIZE is the
+                // only leaf that contributes evidence, so observe it without queuing it.
+                if input.inputs.iter().all(|input| matches!(input, WrappedInput::Raw(_))) {
+                    scan.checks_calldata_size |= input.opcode == CALLDATASIZE;
+                    continue;
+                }
+                if pending_len == INLINE_NODES {
+                    let mut pending = pending[..pending_len].to_vec();
+                    pending.extend(operation.inputs[index..].iter().filter_map(
+                        |input| match input {
+                            WrappedInput::Opcode(input) => {
+                                Some((input.as_ref(), indirect || operation.opcode == CALLDATALOAD))
+                            }
+                            WrappedInput::Raw(_) => None,
+                        },
+                    ));
+                    return scan_large(
+                        pending,
+                        visited[..visited_len].iter().copied().collect(),
+                        scan,
+                    );
+                }
+                pending[pending_len] =
+                    (input.as_ref(), indirect || operation.opcode == CALLDATALOAD);
+                pending_len += 1;
+            }
+        }
+    }
+    scan.finish()
+}
+
+fn scan_large(
+    mut pending: Vec<(&WrappedOpcode, bool)>,
+    mut visited: HashSet<(*const WrappedOpcode, bool)>,
+    mut scan: HeadScan,
+) -> Vec<U256> {
     while let Some((operation, indirect)) = pending.pop() {
         if !visited.insert((operation as *const WrappedOpcode, indirect)) {
             continue;
         }
-        checks_calldata_size |= operation.opcode == CALLDATASIZE;
+        scan.observe(operation, indirect);
+        pending.extend(operation.inputs.iter().filter_map(|input| match input {
+            WrappedInput::Opcode(input) => {
+                Some((input.as_ref(), indirect || operation.opcode == CALLDATALOAD))
+            }
+            WrappedInput::Raw(_) => None,
+        }));
+    }
+    scan.finish()
+}
+
+#[derive(Default)]
+struct HeadScan {
+    heads: Vec<(U256, bool)>,
+    checks_calldata_size: bool,
+}
+
+impl HeadScan {
+    fn observe(&mut self, operation: &WrappedOpcode, indirect: bool) {
+        self.checks_calldata_size |= operation.opcode == CALLDATASIZE;
         if operation.opcode == ADD && operation.inputs.len() == 2 {
             for (base, offset) in [(0, 1), (1, 0)] {
                 if constant(&operation.inputs[base]) != Some(U256::from(4)) {
@@ -54,28 +130,26 @@ fn calldata_heads(condition: &WrappedOpcode) -> Vec<U256> {
                             if head >= U256::from(4) &&
                                 (head - U256::from(4)) % U256::from(32) == U256::ZERO
                             {
-                                heads.push((head, indirect));
+                                self.heads.push((head, indirect));
                             }
                         }
                     }
                 }
             }
         }
-        pending.extend(operation.inputs.iter().filter_map(|input| match input {
-            WrappedInput::Opcode(input) => {
-                Some((input.as_ref(), indirect || operation.opcode == CALLDATALOAD))
-            }
-            WrappedInput::Raw(_) => None,
-        }));
     }
-    // An addition to a scalar argument is not sufficient evidence of a tail pointer.
-    let mut heads: Vec<_> = heads
-        .into_iter()
-        .filter_map(|(head, indirect)| (checks_calldata_size || indirect).then_some(head))
-        .collect();
-    heads.sort_unstable();
-    heads.dedup();
-    heads
+
+    fn finish(self) -> Vec<U256> {
+        // An addition to a scalar argument is not sufficient evidence of a tail pointer.
+        let mut heads: Vec<_> = self
+            .heads
+            .into_iter()
+            .filter_map(|(head, indirect)| (self.checks_calldata_size || indirect).then_some(head))
+            .collect();
+        heads.sort_unstable();
+        heads.dedup();
+        heads
+    }
 }
 
 fn constant(input: &WrappedInput) -> Option<U256> {
@@ -166,5 +240,26 @@ mod tests {
         );
         let load = WrappedOpcode::new(CALLDATALOAD, vec![pointer.into()]);
         assert_eq!(frame(&bounds(36, 31)), frame(&load));
+    }
+
+    #[test]
+    fn small_and_large_shared_conditions_preserve_indirect_head_evidence() {
+        for (depth, repeated_children) in [(0, false), (40, false), (40, true)] {
+            let pointer = WrappedInput::from(tail(36));
+            let load = WrappedOpcode::new(CALLDATALOAD, vec![pointer.clone()]);
+            // Visit the shared pointer directly before visiting it through the load.
+            // Only the latter provides evidence that this is an ABI tail pointer.
+            let mut condition =
+                WrappedOpcode::new(crate::core::opcodes::OR, vec![load.into(), pointer]);
+            for _ in 0..depth {
+                let shared = WrappedInput::from(condition);
+                condition = if repeated_children {
+                    WrappedOpcode::new(crate::core::opcodes::OR, vec![shared.clone(), shared])
+                } else {
+                    WrappedOpcode::new(crate::core::opcodes::ISZERO, vec![shared])
+                };
+            }
+            assert_eq!(calldata_heads(&condition), vec![U256::from(36)]);
+        }
     }
 }
