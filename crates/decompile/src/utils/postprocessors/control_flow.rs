@@ -109,11 +109,11 @@ fn calldata_offset(expr: &Expr) -> Option<bool> {
         Expr::Index { base, index } if matches!(&**base, Expr::Identifier(name) if name == "msg.data") => {
             calldata_offset(index).map(|_| true)
         }
-        Expr::Binary { op, lhs, rhs }
-            if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl) =>
-        {
-            Some(calldata_offset(lhs)? || calldata_offset(rhs)?)
-        }
+        Expr::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl,
+            lhs,
+            rhs,
+        } => Some(calldata_offset(lhs)? || calldata_offset(rhs)?),
         _ => None,
     }
 }
