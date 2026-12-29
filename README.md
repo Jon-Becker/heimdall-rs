@@ -14,6 +14,7 @@ Currently, Heimdall supports the following operations:
  * EVM Bytecode Disassembly
  * EVM Smart-Contract Control Flow Graph Generation
  * EVM Smart-Contract Decompilation
+ * [Smart-Contract Storage Layout Inference](./crates/layout/README.md)
  * Smart-Contract Storage Dumping
  * Raw Transaction Calldata Decoding
  * Raw Transaction Trace Decoding
