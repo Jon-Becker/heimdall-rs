@@ -168,7 +168,7 @@ impl AnalyzedFunction {
     /// Get the arguments in a sorted vec
     pub(crate) fn sorted_arguments(&self) -> Vec<(usize, CalldataFrame)> {
         let mut arguments: Vec<_> = self.arguments.clone().into_iter().collect();
-        arguments.sort_by(|x, y| x.0.cmp(&y.0));
+        arguments.sort_by_key(|(offset, _)| *offset);
         arguments
     }
 

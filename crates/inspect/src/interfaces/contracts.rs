@@ -74,9 +74,9 @@ impl Contracts {
             let labels =
                 try_join_all(handles).await.map_err(|e| Error::TransposeError(e.to_string()))?;
 
-            self.contracts.extend(addresses.into_iter().zip(labels.into_iter()).map(
-                |(address, label)| (address, label.unwrap_or_else(|| address.to_lower_hex())),
-            ));
+            self.contracts.extend(addresses.into_iter().zip(labels).map(|(address, label)| {
+                (address, label.unwrap_or_else(|| address.to_lower_hex()))
+            }));
             // replace None
         } else {
             self.contracts
