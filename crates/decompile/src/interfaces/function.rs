@@ -140,9 +140,9 @@ impl AnalyzedFunction {
         }
     }
 
-    /// Whether this is a constant or not
+    /// Only a function that produces a value can become a constant declaration.
     pub(crate) fn is_constant(&self) -> bool {
-        self.pure && self.arguments.is_empty()
+        self.pure && self.arguments.is_empty() && self.returns.is_some()
     }
 
     /// Gets the inputs for a range of memory
