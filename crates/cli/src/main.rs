@@ -1,6 +1,7 @@
 //! The Heimdall CLI is a command line interface for interacting with Heimdall modules.
 
 pub(crate) mod args;
+mod layout;
 pub(crate) mod output;
 
 use args::{Arguments, Subcommands};
@@ -26,15 +27,20 @@ use heimdall_core::{
 async fn main() -> Result<()> {
     let args = Arguments::parse();
 
-    // setup logging
-    let _ = args.logs.init_tracing();
+    // Keep machine-readable layout output free of log lines.
+    if !matches!(&args.sub, Subcommands::Layout(cmd) if cmd.json && cmd.output == "print") {
+        let _ = args.logs.init_tracing();
+    }
 
     // spawn a new tokio runtime to get remote version while the main runtime is running
     let current_version = current_version();
-    let remote_ver = if current_version.is_nightly() {
-        tokio::task::spawn(remote_nightly_version()).await??
+    let remote_ver = if matches!(args.sub, Subcommands::Layout(_)) {
+        // Layout analysis of local inputs should work offline.
+        None
+    } else if current_version.is_nightly() {
+        Some(tokio::task::spawn(remote_nightly_version()).await??)
     } else {
-        tokio::task::spawn(remote_version()).await??
+        Some(tokio::task::spawn(remote_version()).await??)
     };
 
     let configuration =
@@ -219,6 +225,13 @@ async fn main() -> Result<()> {
             }
         }
 
+        Subcommands::Layout(mut cmd) => {
+            if cmd.rpc_url.is_empty() {
+                cmd.rpc_url = configuration.rpc_url;
+            }
+            layout::run(cmd).await?;
+        }
+
         Subcommands::Dump(mut cmd) => {
             // if the user has not specified a rpc url, use the default
             if cmd.rpc_url.as_str() == "" {
@@ -319,6 +332,7 @@ async fn main() -> Result<()> {
         }
     }
 
+    let Some(remote_ver) = remote_ver else { return Ok(()) };
     // check if the version is up to date
     if current_version.is_nightly() && current_version.ne(&remote_ver) {
         info!("great news! A new nightly build is available!");

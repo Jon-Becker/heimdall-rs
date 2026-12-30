@@ -6,7 +6,7 @@ use heimdall_config::ConfigArgs;
 use heimdall_core::{
     heimdall_cfg::CfgArgs, heimdall_decoder::DecodeArgs, heimdall_decompiler::DecompilerArgs,
     heimdall_disassembler::DisassemblerArgs, heimdall_dump::DumpArgs,
-    heimdall_inspect::InspectArgs,
+    heimdall_inspect::InspectArgs, heimdall_layout::LayoutArgs,
 };
 use heimdall_tracing::{
     tracing_subscriber::filter::Directive, FileWorkerGuard, HeimdallTracer, LayerInfo, LogFormat,
@@ -55,6 +55,9 @@ pub(crate) enum Subcommands {
 
     #[clap(name = "dump", about = "Dump the value of all storage slots accessed by a contract")]
     Dump(DumpArgs),
+
+    #[clap(name = "layout", about = "Infer persistent storage layout from runtime bytecode")]
+    Layout(LayoutArgs),
 
     #[clap(
         name = "inspect",
