@@ -1,6 +1,44 @@
-use alloy::primitives::{Selector, B256};
+use alloy::primitives::{Selector, B256, U256};
+use clap::Parser;
+use derive_builder::Builder;
+use heimdall_config::parse_url_arg;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt};
+
+/// Arguments for storage layout inference.
+#[derive(Debug, Clone, Parser, Builder)]
+#[clap(override_usage = "heimdall layout <TARGET> [OPTIONS]")]
+pub struct LayoutArgs {
+    /// Runtime bytecode, a hex file, or a deployed contract address.
+    pub target: String,
+
+    /// RPC provider or MESC endpoint for a deployed contract.
+    #[clap(long, short, value_parser = parse_url_arg, default_value = "", hide_default_value = true)]
+    #[builder(default)]
+    pub rpc_url: String,
+
+    /// Emit machine-readable JSON.
+    #[clap(long)]
+    #[builder(default)]
+    pub json: bool,
+
+    /// Output directory, or 'print' to write to stdout.
+    #[clap(long, short, default_value = "print")]
+    #[builder(default = "String::from(\"print\")")]
+    pub output: String,
+
+    /// Optional filename prefix when writing to a directory.
+    #[clap(long, short, default_value = "", hide_default_value = true)]
+    #[builder(default)]
+    pub name: String,
+}
+
+impl LayoutArgsBuilder {
+    /// Create a builder using the command defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 /// Shape of the access rooted at a persistent storage slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -46,4 +84,73 @@ pub struct LayoutResult {
     pub unresolved: BTreeSet<usize>,
     /// Whether the traversal reached an analysis limit.
     pub truncated: bool,
+}
+
+impl fmt::Display for StorageKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Scalar => "scalar",
+            Self::Mapping => "mapping",
+            Self::DynamicArray => "dynamic_array",
+            Self::Bytes => "bytes",
+        })
+    }
+}
+
+impl StorageVariable {
+    fn access(&self, selector: Option<&Selector>) -> &'static str {
+        let read = selector.map_or(!self.reads.is_empty(), |s| self.readers.contains(s));
+        let write = selector.map_or(!self.writes.is_empty(), |s| self.writers.contains(s));
+        match (read, write) {
+            (true, true) => "read/write",
+            (true, false) => "read",
+            (false, true) => "write",
+            (false, false) => "-",
+        }
+    }
+}
+
+impl fmt::Display for LayoutResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(last) = self.variables.last() {
+            let slot_width = (U256::from_be_bytes(last.slot.0).bit_len().div_ceil(4) + 2).max(4);
+            writeln!(
+                f,
+                "{:<slot_width$}  OFFSET  WIDTH  {:<13}  {:<10}  SELECTOR",
+                "SLOT", "KIND", "ACCESS"
+            )?;
+            for v in &self.variables {
+                let slot = format!("{:#x}", U256::from_be_bytes(v.slot.0));
+                let mut selectors = v.readers.union(&v.writers);
+                let first = selectors.next();
+                for selector in std::iter::once(first).chain(selectors.map(Some)) {
+                    write!(
+                        f,
+                        "{slot:<slot_width$}  {:>6}  {:>5}  {:<13}  {:<10}  ",
+                        v.offset,
+                        v.width,
+                        v.kind,
+                        v.access(selector)
+                    )?;
+                    match selector {
+                        Some(s) => writeln!(f, "{s}")?,
+                        None => writeln!(f, "?")?,
+                    }
+                }
+            }
+        } else {
+            writeln!(f, "No persistent storage fields resolved.")?;
+        }
+        if !self.unresolved.is_empty() {
+            write!(f, "Unresolved instructions")?;
+            for pc in &self.unresolved {
+                write!(f, " {pc:#x}")?;
+            }
+            writeln!(f)?;
+        }
+        if self.truncated {
+            writeln!(f, "Analysis truncated. Results may be incomplete.")?;
+        }
+        Ok(())
+    }
 }

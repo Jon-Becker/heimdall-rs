@@ -1,7 +1,7 @@
 //! Bytecode-level regressions for storage layout inference.
 
 use alloy::primitives::{keccak256, Selector, B256, U256};
-use heimdall_layout::{analyze, LayoutResult, StorageKind::*};
+use heimdall_layout::{analyze, layout, Error, LayoutArgsBuilder, LayoutResult, StorageKind::*};
 
 fn infer(hex: &str) -> LayoutResult {
     analyze(&alloy::hex::decode(hex.replace(' ', "")).unwrap())
@@ -174,4 +174,13 @@ fn shared_blocks_keep_different_incoming_roots() {
     let roots: Vec<_> = result.variables.iter().map(|v| v.slot.0[31]).collect();
     assert_eq!(roots, [1, 2]);
     assert!(result.variables.iter().all(|v| v.kind == DynamicArray));
+}
+
+#[tokio::test]
+async fn loading_distinguishes_raw_code_addresses_and_errors() {
+    let args = |target: &str| LayoutArgsBuilder::new().target(target.to_owned()).build().unwrap();
+    assert_eq!(layout(args("0x600154")).await.unwrap(), infer("600154"));
+    assert!(matches!(layout(args("0x")).await, Err(Error::EmptyBytecode)));
+    assert!(matches!(layout(args("0xabc")).await, Err(Error::Load(_))));
+    assert!(matches!(layout(args(&"00".repeat(20))).await, Err(Error::MissingRpc)));
 }
