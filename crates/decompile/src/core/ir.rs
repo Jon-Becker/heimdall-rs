@@ -888,6 +888,7 @@ impl Statement {
                 Some(reason) => format!("require({}, {});", condition.render(), reason.render()),
                 None => format!("require({});", condition.render()),
             },
+            Self::Return(Expr::Empty) => "return;".to_string(),
             Self::Return(value) => format!("return {};", value.render()),
             Self::Revert(reason) => match reason {
                 Some(reason @ Expr::Call { .. }) => format!("revert {};", reason.render()),

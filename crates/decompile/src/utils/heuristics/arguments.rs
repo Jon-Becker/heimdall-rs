@@ -3,7 +3,7 @@ use hashbrown::HashSet;
 
 use alloy::primitives::U256;
 use heimdall_vm::core::{
-    opcodes::{opcode_name, CALLDATALOAD, ISZERO},
+    opcodes::{self, opcode_name, WrappedInput, WrappedOpcode, CALLDATALOAD, ISZERO},
     types::{byte_size_to_type, convert_bitmask},
     vm::State,
 };
@@ -19,6 +19,36 @@ use crate::{
     utils::constants::{AND_BITMASK_REGEX, AND_BITMASK_REGEX_2},
     Error,
 };
+
+fn pushes_zero(op: &WrappedOpcode) -> bool {
+    match (op.opcode, op.inputs.as_slice()) {
+        (opcodes::PUSH0, []) => true,
+        (opcodes::PUSH1..=opcodes::PUSH32, [WrappedInput::Raw(n)]) => n.is_zero(),
+        _ => false,
+    }
+}
+
+// A simulated zero length may depend on calldata. Require a constant zero or
+// the compiler's empty ABI buffer calculation, end - start with end = start + 0.
+fn empty_return_size(size: &WrappedOpcode) -> bool {
+    use WrappedInput::Opcode;
+
+    if size.opcode != opcodes::SUB {
+        return pushes_zero(size);
+    }
+    let [Opcode(end), Opcode(start)] = size.inputs.as_slice() else { return false };
+    let base = match (end.opcode, end.inputs.as_slice()) {
+        (opcodes::ADD, [Opcode(a), Opcode(b)]) if pushes_zero(a) => b,
+        (opcodes::ADD, [Opcode(a), Opcode(b)]) if pushes_zero(b) => a,
+        _ => end,
+    };
+    // DUP clones a wrapped MLOAD but shares its address operand. Two separate
+    // loads create distinct operands even when they read the same address.
+    base.opcode == opcodes::MLOAD &&
+        start.opcode == opcodes::MLOAD &&
+        matches!((base.inputs.as_slice(), start.inputs.as_slice()),
+            ([Opcode(a)], [Opcode(b)]) if std::sync::Arc::ptr_eq(a, b))
+}
 
 pub(crate) fn argument_heuristic<'a>(
     function: &'a mut AnalyzedFunction,
@@ -130,6 +160,14 @@ pub(crate) fn argument_heuristic<'a>(
                             Expr::from_yul_opcode(&state.last_instruction.input_operations[1]),
                         ],
                     }));
+                }
+
+                // Keep the return in the trace without inventing an ABI output
+                // or erasing a value inferred on another branch.
+                if state.last_instruction.inputs[1].is_zero() &&
+                    state.last_instruction.input_operations.get(1).is_some_and(empty_return_size)
+                {
+                    return Ok(());
                 }
 
                 // if we've already determined a return type, we don't want to do it again.
