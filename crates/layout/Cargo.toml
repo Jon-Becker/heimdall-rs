@@ -1,0 +1,27 @@
+[package]
+name = "heimdall-layout"
+description = "Infer persistent storage layout from EVM runtime bytecode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+heimdall-vm.workspace = true
+alloy.workspace = true
+hashbrown.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+eyre.workspace = true
+serde_json.workspace = true
