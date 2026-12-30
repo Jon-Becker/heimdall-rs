@@ -24,14 +24,16 @@ jobs:
           - os: macos-latest
 
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
+      - name: Test RPC fallback
+        run: node --test .github/tests/with-test-rpc.test.cjs
       - name: Run Tests
         env:
-          RPC_URL: ${{ secrets.RPC_URL || 'https://eth.drpc.org' }}
+          RPC_URL: ${{ secrets.RPC_URL }}
           WS_RPC_URL: ${{ secrets.WS_RPC_URL || 'wss://arbitrum.drpc.org' }}
-        run: make test
+        run: node .github/scripts/with-test-rpc.cjs make test
 
   doctest:
     runs-on: ubuntu-latest
@@ -48,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy
@@ -82,7 +84,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rustc
