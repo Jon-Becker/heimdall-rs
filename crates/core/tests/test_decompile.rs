@@ -9,6 +9,29 @@ mod integration_tests {
     use serde_json::Value;
 
     #[tokio::test]
+    async fn getter_before_its_dispatcher_excludes_fallthrough_writes() {
+        // Jump to the dispatcher at PC 13. The matching branch jumps back to the getter
+        // at PC 3. Only the fallthrough path reads an argument and writes to slot 0.
+        let code = concat!(
+            "600d56",
+            "5b6001545f5260205ff3",
+            "5b5f3560e01c631234567814600357",
+            "6004355f5500",
+        );
+        let args = DecompilerArgsBuilder::new()
+            .target(code.to_owned())
+            .skip_resolving(true)
+            .include_solidity(true)
+            .build()
+            .unwrap();
+        let result = decompile(args).await.unwrap();
+        let getter = &result.abi.functions["Unresolved_12345678"][0];
+        assert!(getter.inputs.is_empty());
+        assert_eq!(getter.outputs.len(), 1);
+        assert_eq!(getter.state_mutability, alloy_json_abi::StateMutability::View);
+    }
+
+    #[tokio::test]
     async fn test_decompile_precompile() {
         let rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| {
             println!("RPC_URL not set, skipping test");
