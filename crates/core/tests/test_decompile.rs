@@ -21,6 +21,22 @@ mod integration_tests {
     }
 
     #[tokio::test]
+    async fn legacy_packed_read_matches_shift_without_rewriting_signed_division() {
+        // Read two bytes at offset 1 in slot 3 via DIV or SHR, then return the field.
+        let legacy = "6101006003540461ffff165f5260205ff3";
+        let shifted = "60035460081c61ffff165f5260205ff3";
+        let source = decompile_return(legacy, false).await.source.unwrap();
+        assert!(source.contains("uint16 public unresolved_12345678; // storage slot: 0x03"));
+        assert_eq!(source, decompile_return(shifted, false).await.source.unwrap());
+
+        // The outer DIV by one simplifies away. The remaining SDIV must stay signed.
+        let signed = decompile_return("6001610100600354050461ffff165f5260205ff3", false).await;
+        assert!(signed.source.unwrap().contains(" / 0x0100"));
+        let yul = decompile_return(legacy, true).await.source.unwrap();
+        assert!(yul.contains("div(sload(0x03), 0x0100)"));
+    }
+
+    #[tokio::test]
     async fn empty_returns_have_no_abi_output_or_constant_declaration() {
         for body in [
             "5f5ff3",               // return(0, 0) with PUSH0
