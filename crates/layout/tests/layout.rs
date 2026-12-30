@@ -105,6 +105,17 @@ fn codecopy_respects_full_width_literals_and_partial_overwrites() {
 }
 
 #[test]
+fn follows_checked_array_indices_without_guessing_unbounded_slots() {
+    let result = infer("600435 60048110 600b5700 5b60060154");
+    let slots: Vec<_> = result.variables.iter().map(|v| v.slot.0[31]).collect();
+    assert_eq!(slots, [6, 7, 8, 9]);
+    assert!(result.unresolved.is_empty());
+    let unknown = infer("600435 60060154");
+    assert!(unknown.variables.is_empty());
+    assert_eq!(unknown.unresolved, [6].into());
+}
+
+#[test]
 fn selectors_belong_only_to_the_matched_branch() {
     let result = infer("5f3560e01c 80630000123414 601357 60015400 5b60025400");
     assert!(result.variables[0].readers.is_empty());
@@ -124,8 +135,25 @@ fn rejects_invalid_targets_and_ignores_unreachable_or_transient_storage() {
 }
 
 #[test]
-fn cycles_converge() {
+fn cycles_converge_and_large_expansions_are_reported() {
     assert_eq!(infer("5b5f56"), LayoutResult::default());
+    let large = infer("600435 61ffff 8110 600c5700 5b54");
+    assert!(large.truncated);
+    assert!(!large.variables.is_empty() && large.variables.len() < 65535);
+}
+
+#[test]
+fn packed_array_keeps_the_remainder_of_the_final_word() {
+    // uint80[41] at slot 7. Extract (slot[7 + i / 3] >> (80 * (i % 3))) & uint80.max.
+    let code = "600435 6029 8110 600b5700 5b 60038104 60070154 90 60039006 605002 1c 69ffffffffffffffffffff 16";
+    let result = infer(code);
+    assert_eq!(result.variables.len(), 41);
+    for (i, v) in result.variables.iter().enumerate() {
+        assert_eq!(v.slot, B256::from(U256::from(7 + i / 3)));
+        assert_eq!((v.offset, v.width), ((i % 3) as u8 * 10, 10));
+    }
+    assert!(result.unresolved.is_empty());
+    assert_eq!(result, infer(code));
 }
 
 #[test]

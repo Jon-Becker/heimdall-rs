@@ -1,10 +1,12 @@
 //! Reconcile observations from different paths and function selectors.
 
-use crate::{StorageKind, StorageVariable};
+use crate::{value::Slots, StorageKind, StorageVariable};
 use alloy::primitives::{keccak256, Selector, U256};
 use std::collections::{BTreeMap, BTreeSet};
 
-// Bound the number of literal key and mapping root pairs.
+// Bound expansion from encoded array lengths and from pairs of literal mapping inputs.
+const MAX_EXPANDED_SLOTS: usize = 16_384;
+const MAX_EXPANDED_ACCESSES: usize = 262_144;
 const MAX_LITERAL_KEYS: usize = 128;
 const MAX_MAPPING_ROOTS: usize = 64;
 
@@ -78,6 +80,7 @@ impl Accesses {
 #[derive(Default)]
 pub(super) struct Fields {
     slots: BTreeMap<U256, Slot>,
+    arrays: BTreeMap<Slots, Slot>,
     keys: BTreeSet<U256>,
     array_roots: BTreeMap<U256, U256>,
 }
@@ -230,34 +233,38 @@ impl Fields {
         }
     }
 
-    fn entry(&mut self, slot: U256) -> &mut Slot {
-        self.slots.entry(slot).or_insert_with(|| {
-            self.array_roots.insert(array_base(slot), slot);
-            Slot::default()
-        })
+    fn entry(&mut self, slot: Slots) -> &mut Slot {
+        if slot.count == 1 {
+            self.slots.entry(slot.start).or_insert_with(|| {
+                self.array_roots.insert(array_base(slot.start), slot.start);
+                Slot::default()
+            })
+        } else {
+            self.arrays.entry(slot).or_default()
+        }
     }
 
-    pub(super) fn indexed(&mut self, slot: U256) {
+    pub(super) fn indexed(&mut self, slot: Slots) {
         self.entry(slot).indexed = true;
     }
 
-    pub(super) fn marker(&mut self, slot: U256) {
+    pub(super) fn marker(&mut self, slot: Slots) {
         self.entry(slot).marker = true;
     }
 
-    pub(super) fn length(&mut self, slot: U256) {
+    pub(super) fn length(&mut self, slot: Slots) {
         self.entry(slot).length = true;
     }
 
-    pub(super) fn read(&mut self, slot: U256, kind: StorageKind, part: Part, site: Site) {
+    pub(super) fn read(&mut self, slot: Slots, kind: StorageKind, part: Part, site: Site) {
         self.entry(slot).accesses(kind, part).reads.insert(site);
     }
 
-    pub(super) fn write(&mut self, slot: U256, kind: StorageKind, part: Part, site: Site) {
+    pub(super) fn write(&mut self, slot: Slots, kind: StorageKind, part: Part, site: Site) {
         self.entry(slot).accesses(kind, part).writes.insert(site);
     }
 
-    pub(super) fn preserve(&mut self, slot: U256, site: Site, written: Part) {
+    pub(super) fn preserve(&mut self, slot: Slots, site: Site, written: Part) {
         let keep = if written.offset == 0 {
             Part { offset: written.width, width: 32 - written.width }
         } else if written.offset + written.width == 32 {
@@ -268,7 +275,36 @@ impl Fields {
         self.entry(slot).preserve.insert((site, keep));
     }
 
-    pub(super) fn finish(mut self) -> Vec<StorageVariable> {
+    // Expand fixed arrays once, after deduplicating observations. Cap both
+    // materialized slots and access records regardless of the encoded bound.
+    fn expand(&mut self, truncated: &mut bool) {
+        let mut budget = MAX_EXPANDED_ACCESSES;
+        let mut remaining = MAX_EXPANDED_SLOTS;
+        for (range, evidence) in std::mem::take(&mut self.arrays) {
+            let cost: usize = evidence.parts.values().map(|a| a.reads.len() + a.writes.len()).sum();
+            for slot in range.values() {
+                if remaining == 0 || budget < cost {
+                    *truncated = true;
+                    return;
+                }
+                budget -= cost;
+                remaining -= 1;
+                let dst = self.slots.entry(slot).or_default();
+                dst.marker |= evidence.marker;
+                dst.indexed |= evidence.indexed;
+                dst.length |= evidence.length;
+                dst.preserve.extend(&evidence.preserve);
+                for (part, uses) in &evidence.parts {
+                    let access = dst.parts.entry(*part).or_default();
+                    access.reads.extend(&uses.reads);
+                    access.writes.extend(&uses.writes);
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish(mut self, truncated: &mut bool) -> Vec<StorageVariable> {
+        self.expand(truncated);
         self.merge_literals();
         let mut output = Vec::with_capacity(self.slots.len());
         for (slot, evidence) in self.slots {
