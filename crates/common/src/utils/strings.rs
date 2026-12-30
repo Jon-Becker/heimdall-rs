@@ -21,15 +21,7 @@ pub fn decode_hex(mut s: &str) -> Result<Vec<u8>> {
     // normalize
     s = s.trim_start_matches("0x").trim();
 
-    if s.is_empty() {
-        return Ok(vec![]);
-    }
-
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16))
-        .collect::<Result<Vec<u8>, _>>()
-        .map_err(|_| eyre!("invalid hex string: {}", s))
+    alloy::hex::decode(s).map_err(|_| eyre!("invalid hex string: {}", s))
 }
 
 /// Encodes a vector of bytes into a hex string
@@ -456,6 +448,14 @@ mod tests {
         let hex = "012345";
         let result = decode_hex(hex).expect("should decode hex");
         assert_eq!(result, vec![1, 35, 69]);
+    }
+
+    #[test]
+    fn test_decode_invalid_hex() {
+        // Targets can be file paths, so pairs of bytes may split a UTF-8 character.
+        for invalid in ["0xabc", "aa💎bb", "0g"] {
+            assert!(decode_hex(invalid).is_err());
+        }
     }
 
     #[test]
