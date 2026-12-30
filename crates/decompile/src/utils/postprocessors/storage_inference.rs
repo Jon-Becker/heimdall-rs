@@ -77,14 +77,26 @@ fn packed_path(expr: &Expr) -> Option<StoragePath> {
         Expr::StorageAccess(path) => {
             Some(StoragePath::PackedField { parent: path.clone(), bit_offset: 0, bit_width: width })
         }
-        Expr::Binary { op: BinaryOp::Shr, lhs, rhs } => {
+        Expr::Binary { op, lhs, rhs } => {
             let Expr::StorageAccess(path) = &**lhs else { return None };
-            let Expr::Literal(offset) = &**rhs else { return None };
-            Some(StoragePath::PackedField {
-                parent: path.clone(),
-                bit_offset: (*offset).try_into().ok()?,
-                bit_width: width,
-            })
+            let Expr::Literal(amount) = &**rhs else { return None };
+            // Before SHR, Solidity shifted packed words by dividing by 256^n.
+            // SDIV rounds toward zero, so it cannot be treated as a logical shift.
+            let bit_offset = match op {
+                BinaryOp::Shr => (*amount).try_into().ok()?,
+                BinaryOp::Div if amount.is_power_of_two() => {
+                    let bits = amount.trailing_zeros() as u16;
+                    if !bits.is_multiple_of(8) {
+                        return None;
+                    }
+                    bits
+                }
+                _ => return None,
+            };
+            if bit_offset > 256 - width {
+                return None;
+            }
+            Some(StoragePath::PackedField { parent: path.clone(), bit_offset, bit_width: width })
         }
         _ => None,
     }
@@ -279,6 +291,62 @@ mod tests {
         .unwrap();
         storage_inference_postprocessor(&mut Statement::CloseBlock, &mut state).unwrap();
         assert!(!state.symbolic_memory.contains_key(&U256::ZERO));
+    }
+
+    fn masked_storage_division(opcode: u8, divisor: U256, mask: U256, flipped: bool) -> Statement {
+        use heimdall_vm::core::opcodes::{self, WrappedOpcode};
+
+        let load = WrappedOpcode::new(opcodes::SLOAD, vec![U256::from(3).into()]);
+        let div = WrappedOpcode::new(opcode, vec![load.into(), divisor.into()]);
+        let mut inputs = vec![div.into(), mask.into()];
+        if flipped {
+            inputs.reverse();
+        }
+        let and = WrappedOpcode::new(opcodes::AND, inputs);
+        let mut statement = Statement::Return(Expr::from_opcode(&and));
+        storage_inference_postprocessor(&mut statement, &mut PostprocessorState::default())
+            .unwrap();
+        statement
+    }
+
+    #[test]
+    fn recognizes_legacy_packed_reads_in_either_mask_order() {
+        use heimdall_vm::core::opcodes::DIV;
+
+        for flipped in [false, true] {
+            for (offset, width) in [(8_u16, 8_u16), (160, 16), (248, 8)] {
+                let statement = masked_storage_division(
+                    DIV,
+                    U256::from(1) << offset,
+                    U256::MAX >> (256 - width),
+                    flipped,
+                );
+                let Statement::Return(Expr::StorageAccess(path)) = statement else {
+                    panic!("expected a packed storage access")
+                };
+                assert_eq!(path.root(), &Expr::Literal(U256::from(3)));
+                assert!(matches!(*path, StoragePath::PackedField { bit_offset, bit_width, .. }
+                    if bit_offset == offset && bit_width == width));
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_ambiguous_divisions_and_partial_masks_alone() {
+        use heimdall_vm::core::opcodes::{DIV, SDIV};
+
+        for (opcode, divisor, mask) in [
+            (SDIV, U256::from(256), 0xff),
+            (DIV, U256::ZERO, 0xff),
+            (DIV, U256::from(2), 0xff),
+            (DIV, U256::from(257), 0xff),
+            (DIV, U256::from(256), 0xf0),
+            (DIV, U256::from(256), 0xff00),
+            (DIV, U256::from(1) << 248, 0xffff),
+        ] {
+            let statement = masked_storage_division(opcode, divisor, U256::from(mask), false);
+            assert!(statement.render(RenderTarget::Solidity).contains(" / "));
+        }
     }
 
     #[test]
