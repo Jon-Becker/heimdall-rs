@@ -4,6 +4,7 @@ members = [
     "crates/decompile",
     "crates/tracing",
     "crates/inspect",
+    "crates/layout",
     "crates/decode",
     "crates/common",
     "crates/config",
@@ -118,6 +119,7 @@ heimdall-tracing = { path = "crates/tracing" }
 heimdall-cfg = { path = "crates/cfg" }
 heimdall-dump = { path = "crates/dump" }
 heimdall-inspect = { path = "crates/inspect" }
+heimdall-layout = { path = "crates/layout" }
 heimdall-decoder = { path = "crates/decode" }
 heimdall-decompiler = { path = "crates/decompile" }
 heimdall-disassembler = { path = "crates/disassemble" }
