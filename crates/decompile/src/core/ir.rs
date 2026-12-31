@@ -21,6 +21,7 @@ pub(crate) enum BinaryOp {
     Sub,
     Mul,
     Div,
+    SignedDiv,
     Mod,
     Exp,
     Lt,
@@ -43,7 +44,7 @@ impl BinaryOp {
             Self::Add => "+",
             Self::Sub => "-",
             Self::Mul => "*",
-            Self::Div => "/",
+            Self::Div | Self::SignedDiv => "/",
             Self::Mod => "%",
             Self::Exp => "**",
             Self::Lt => "<",
@@ -69,7 +70,7 @@ impl BinaryOp {
             Self::Lt | Self::Le | Self::Gt | Self::Ge | Self::Eq | Self::Ne => 5,
             Self::Shl | Self::Shr => 6,
             Self::Add | Self::Sub => 7,
-            Self::Mul | Self::Div | Self::Mod => 8,
+            Self::Mul | Self::Div | Self::SignedDiv | Self::Mod => 8,
             Self::Exp => 9,
         }
     }
@@ -251,7 +252,8 @@ impl Expr {
             opcodes::ADD => binary(BinaryOp::Add, 0, 1),
             opcodes::SUB => binary(BinaryOp::Sub, 0, 1),
             opcodes::MUL => binary(BinaryOp::Mul, 0, 1),
-            opcodes::DIV | opcodes::SDIV => binary(BinaryOp::Div, 0, 1),
+            opcodes::DIV => binary(BinaryOp::Div, 0, 1),
+            opcodes::SDIV => binary(BinaryOp::SignedDiv, 0, 1),
             opcodes::MOD | opcodes::SMOD => binary(BinaryOp::Mod, 0, 1),
             opcodes::ADDMOD => Self::binary(
                 BinaryOp::Mod,
@@ -526,11 +528,11 @@ impl Expr {
                     {
                         lhs
                     }
-                    (BinaryOp::Mul | BinaryOp::Div, _, Self::Literal(value))
-                        if *value == U256::from(1) =>
-                    {
-                        lhs
-                    }
+                    (
+                        BinaryOp::Mul | BinaryOp::Div | BinaryOp::SignedDiv,
+                        _,
+                        Self::Literal(value),
+                    ) if *value == U256::from(1) => lhs,
                     (BinaryOp::Mul, Self::Literal(value), _) if *value == U256::from(1) => rhs,
                     (BinaryOp::BitAnd, _, Self::Literal(value)) if *value == U256::MAX => lhs,
                     (BinaryOp::BitAnd, Self::Literal(value), _) if *value == U256::MAX => rhs,
@@ -863,7 +865,7 @@ impl Statement {
                         BinaryOp::Add => Some("+="),
                         BinaryOp::Sub => Some("-="),
                         BinaryOp::Mul => Some("*="),
-                        BinaryOp::Div => Some("/="),
+                        BinaryOp::Div | BinaryOp::SignedDiv => Some("/="),
                         BinaryOp::Mod => Some("%="),
                         _ => None,
                     };
@@ -888,6 +890,7 @@ impl Statement {
                 Some(reason) => format!("require({}, {});", condition.render(), reason.render()),
                 None => format!("require({});", condition.render()),
             },
+            Self::Return(Expr::Empty) => "return;".to_string(),
             Self::Return(value) => format!("return {};", value.render()),
             Self::Revert(reason) => match reason {
                 Some(reason @ Expr::Call { .. }) => format!("revert {};", reason.render()),
