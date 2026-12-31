@@ -264,6 +264,9 @@ impl Expr {
                 input(2),
             ),
             opcodes::EXP => binary(BinaryOp::Exp, 0, 1),
+            opcodes::SIGNEXTEND => {
+                Self::Call { callee: "signextend".to_string(), args: vec![input(0), input(1)] }
+            }
             opcodes::LT | opcodes::SLT => binary(BinaryOp::Lt, 0, 1),
             opcodes::GT | opcodes::SGT => binary(BinaryOp::Gt, 0, 1),
             opcodes::EQ => binary(BinaryOp::Eq, 0, 1),
@@ -360,9 +363,10 @@ impl Expr {
     fn calldata_load(offset: Expr) -> Self {
         match offset {
             Self::Literal(value) => match usize::try_from(value) {
-                Ok(offset) if offset < 4 => Self::index("msg.data", Self::Literal(value)),
-                Ok(offset) => Self::identifier(format!("arg{}", (offset - 4) / 32)),
-                Err(_) => Self::index("msg.data", Self::Literal(value)),
+                Ok(offset) if offset >= 4 && (offset - 4) % 32 == 0 => {
+                    Self::identifier(format!("arg{}", (offset - 4) / 32))
+                }
+                _ => Self::index("msg.data", Self::Literal(value)),
             },
             offset => Self::index("msg.data", offset),
         }
@@ -1021,6 +1025,19 @@ mod tests {
             ],
         );
         assert_eq!(Expr::from_opcode(&add).render(), "arg0");
+    }
+
+    #[test]
+    fn only_aligned_calldata_head_reads_use_argument_identifiers() {
+        for offset in [0u64, 3, 4, 5, 35, 36, 37] {
+            let load = WrappedOpcode::new(opcodes::CALLDATALOAD, vec![U256::from(offset).into()]);
+            let expected = if offset >= 4 && (offset - 4) % 32 == 0 {
+                Expr::identifier(format!("arg{}", (offset - 4) / 32))
+            } else {
+                Expr::index("msg.data", Expr::Literal(U256::from(offset)))
+            };
+            assert_eq!(Expr::from_opcode(&load), expected, "offset={offset}");
+        }
     }
 
     #[test]
