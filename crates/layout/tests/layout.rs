@@ -1,0 +1,149 @@
+//! Bytecode-level regressions for storage layout inference.
+
+use alloy::primitives::{keccak256, Selector, B256, U256};
+use heimdall_layout::{analyze, LayoutResult, StorageKind::*};
+
+fn infer(hex: &str) -> LayoutResult {
+    analyze(&alloy::hex::decode(hex.replace(' ', "")).unwrap())
+}
+
+#[test]
+fn packed_reads_keep_the_original_byte_offsets() {
+    // div(word, 1) & address_mask, (word >> 160) & 0xffff, signextend(2, word >> 176)
+    let result = infer(concat!(
+        "600854 60019004 73ffffffffffffffffffffffffffffffffffffffff 1650 ",
+        "600854 60a01c 61ffff 1650 ",
+        "600854 60b01c 60020b",
+    ));
+    let parts: Vec<_> = result.variables.iter().map(|v| (v.offset, v.width)).collect();
+    assert_eq!(parts, [(0, 20), (20, 2), (22, 3)]);
+    assert!(result.variables.iter().all(|v| v.slot == B256::from(U256::from(8))));
+    // Fixed-size bytes are left-aligned when returned by the ABI.
+    let field = &infer("5f54 60181b 67ffffffffffffffff 60c01b 16").variables[0];
+    assert_eq!((field.offset, field.width), (21, 8));
+}
+
+#[test]
+fn translates_big_endian_byte_and_signed_shift_offsets() {
+    let byte = &infer("5f54 60021a").variables[0];
+    assert_eq!((byte.offset, byte.width), (29, 1));
+    let signed = &infer("5f54 60501b 60f01d").variables[0];
+    assert_eq!((signed.offset, signed.width), (20, 2));
+}
+
+#[test]
+fn writes_preserve_neighbours_and_keep_whole_word_evidence() {
+    // An update preserving the high 31 bytes only writes the low byte.
+    let result = infer("5f54 60ff1916 3317 5f55");
+    assert_eq!(result.variables.len(), 1);
+    let field = &result.variables[0];
+    assert_eq!((field.offset, field.width), (0, 1));
+    assert!(field.reads.is_empty());
+    assert_eq!(field.writes, [9].into());
+    // A mask in the middle preserves bytes on both sides.
+    let result = infer("5f54 61ffff 60a01b 1916 3317 5f55");
+    let field = &result.variables[0];
+    assert_eq!((field.offset, field.width), (20, 2));
+    assert!(field.reads.is_empty());
+    assert_eq!(field.writes.len(), 1);
+    // Clearing the whole slot writes both fields.
+    let result = infer("5f54 60ff1650 5f54 60081c 60ff1650 5f5f55");
+    assert_eq!(result.variables.len(), 2);
+    assert!(result.variables.iter().all(|v| v.writes.len() == 1 && v.reads.len() == 1));
+}
+
+#[test]
+fn nested_mapping_and_array_elements_keep_the_outer_root() {
+    let result = infer(concat!(
+        "6005 602052 335f52 60405f20 602052 325f52 60405f20 600101 5450 ",
+        "60095f52 60205f20 3301 54",
+    ));
+    assert_eq!(result.variables.len(), 2);
+    for (v, (slot, kind)) in result.variables.iter().zip([(5, Mapping), (9, DynamicArray)]) {
+        assert_eq!(v.slot, B256::from(U256::from(slot)));
+        assert_eq!((v.kind, v.width), (kind, 32));
+    }
+    assert!(result.unresolved.is_empty());
+}
+
+#[test]
+fn dynamic_mapping_keys_end_in_a_slot_word() {
+    // mstore(0x80 + key.length, 12), then hash key.length + 32 bytes.
+    let result = infer("600435 80 608001 600c90 52 602001 608020 54");
+    assert_eq!(result.variables[0].kind, Mapping);
+    assert_eq!(result.variables[0].slot, B256::from(U256::from(12)));
+}
+
+#[test]
+fn bytes_require_more_than_a_flag_bit() {
+    assert_eq!(infer("600354 600116").variables[0].kind, Scalar);
+    assert_eq!(infer("600354 8060011650 60011c").variables[0].kind, Bytes);
+}
+
+#[test]
+fn recognizes_precomputed_array_bases_and_namespace_alignment() {
+    let root = U256::from(3);
+    let hash = keccak256(root.to_be_bytes::<32>());
+    let result = infer(&format!("60035450 7f{} 330154", alloy::hex::encode(hash)));
+    assert_eq!(result.variables.len(), 1);
+    assert_eq!(result.variables[0].kind, DynamicArray);
+    assert!(result.unresolved.is_empty());
+    let namespace = infer("60035f52 60205f20 60ff1916 54");
+    let aligned = U256::from_be_bytes(hash.0) & !U256::from(255);
+    assert_eq!(namespace.variables[0].slot, B256::from(aligned));
+    assert_eq!(namespace.variables[0].kind, Scalar);
+}
+
+#[test]
+fn codecopy_respects_full_width_literals_and_partial_overwrites() {
+    let word = "ab".repeat(32);
+    let result = infer(&format!("6020 600a 5f39 5f51 5400 {word}"));
+    assert_eq!(result.variables[0].slot, B256::repeat_byte(0xab));
+    let overwritten = infer("60045f52 335f53 60205f2054");
+    assert!(overwritten.variables.is_empty());
+    assert_eq!(overwritten.unresolved.len(), 1);
+}
+
+#[test]
+fn selectors_belong_only_to_the_matched_branch() {
+    let result = infer("5f3560e01c 80630000123414 601357 60015400 5b60025400");
+    assert!(result.variables[0].readers.is_empty());
+    assert_eq!(result.variables[1].readers, [Selector::from([0, 0, 0x12, 0x34])].into());
+    assert_eq!(result.variables[1].reads, [22].into());
+}
+
+#[test]
+fn rejects_invalid_targets_and_ignores_unreachable_or_transient_storage() {
+    for code in ["", "00 5f54", "fe 5f54", "54 5f54", "600456 615b00 5f54", "7f54", "5f5c 5f5d"] {
+        assert_eq!(infer(code), LayoutResult::default(), "{code}");
+    }
+    let result = infer("3354503356");
+    assert!(result.variables.is_empty());
+    assert_eq!(result.unresolved, [1, 4].into());
+    assert!(!result.truncated);
+}
+
+#[test]
+fn cycles_converge() {
+    assert_eq!(infer("5b5f56"), LayoutResult::default());
+}
+
+#[test]
+fn memory_writes_invalidate_only_overlapping_scratch_words() {
+    let copied = infer("60095f52 60205f60405e 602060402054");
+    assert_eq!(copied.variables[0].slot, B256::from(U256::from(9)));
+    assert_eq!(copied.variables[0].kind, DynamicArray);
+    let intact = infer("6009602052 60205f604037 60405f2054");
+    assert_eq!(intact.variables[0].kind, Mapping);
+    let overlap = infer("6009602052 60205f601f37 60405f2054");
+    assert!(overlap.variables.is_empty());
+    assert_eq!(overlap.unresolved.len(), 1);
+}
+
+#[test]
+fn shared_blocks_keep_different_incoming_roots() {
+    let result = infer("33 600b57 60015f52 601056 5b60025f52 5b60205f2054");
+    let roots: Vec<_> = result.variables.iter().map(|v| v.slot.0[31]).collect();
+    assert_eq!(roots, [1, 2]);
+    assert!(result.variables.iter().all(|v| v.kind == DynamicArray));
+}
