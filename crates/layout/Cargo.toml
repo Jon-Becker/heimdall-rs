@@ -17,11 +17,17 @@ workspace = true
 bench = false
 
 [dependencies]
+heimdall-common.workspace = true
+heimdall-config.workspace = true
 heimdall-vm.workspace = true
 alloy.workspace = true
+clap.workspace = true
+derive_builder.workspace = true
+eyre.workspace = true
 hashbrown.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-eyre.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
