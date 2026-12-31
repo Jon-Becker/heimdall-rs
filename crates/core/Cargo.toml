@@ -43,6 +43,7 @@ heimdall-cfg = { workspace = true }
 heimdall-dump = { workspace = true }
 heimdall-decoder = { workspace = true }
 heimdall-inspect = { workspace = true }
+heimdall-layout = { workspace = true }
 heimdall-decompiler = { workspace = true }
 heimdall-disassembler = { workspace = true }
 
@@ -69,4 +70,8 @@ harness = false
 
 [[bench]]
 name = "bench_inspect"
+harness = false
+
+[[bench]]
+name = "bench_layout"
 harness = false
