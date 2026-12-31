@@ -393,9 +393,7 @@ pub async fn decompile(args: DecompilerArgs) -> Result<DecompileResult, Error> {
         &all_resolved_events,
         &abi,
         &storage_variables,
-        args.llm_postprocess,
-        args.openrouter_api_key,
-        args.model,
+        args.llm_postprocess.then_some((args.openrouter_api_key.as_str(), args.model.as_str())),
     )
     .await?;
 

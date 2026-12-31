@@ -34,11 +34,13 @@ jobs:
 
       - name: Get base branch coverage
         env: &rpc
-          RPC_URL: ${{ secrets.RPC_URL || 'https://eth.drpc.org' }}
+          RPC_URL: ${{ secrets.RPC_URL }}
           WS_RPC_URL: ${{ secrets.WS_RPC_URL || 'wss://arbitrum.drpc.org' }}
         run: |
+          # The base commit may predate the RPC helper. Use the same helper for both runs.
+          cp .github/scripts/with-test-rpc.cjs "$RUNNER_TEMP/"
           git checkout ${{ github.base_ref }}
-          make test-cov-json
+          node "$RUNNER_TEMP/with-test-rpc.cjs" make test-cov-json
           BASE_COV=$(jq '.data[0].totals.lines.percent' coverage.json)
           echo "BASE_COVERAGE=$BASE_COV" >> $GITHUB_ENV
           rm coverage.json
@@ -47,7 +49,7 @@ jobs:
       - name: Get PR branch coverage
         env: *rpc
         run: |
-          make test-cov-json
+          node "$RUNNER_TEMP/with-test-rpc.cjs" make test-cov-json
           PR_COV=$(jq '.data[0].totals.lines.percent' coverage.json)
           echo "PR_COVERAGE=$PR_COV" >> $GITHUB_ENV
 

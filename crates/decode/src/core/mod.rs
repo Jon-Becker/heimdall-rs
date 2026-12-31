@@ -79,8 +79,7 @@ pub async fn decode(mut args: DecodeArgs) -> Result<DecodeResult, Error> {
         );
 
         // prefix with four zero bytes to avoid selector issues
-        calldata =
-            [0x00, 0x00, 0x00, 0x00].into_iter().chain(constructor.arguments.into_iter()).collect();
+        calldata = [0x00, 0x00, 0x00, 0x00].into_iter().chain(constructor.arguments).collect();
 
         // ensure we dont resolve signatures, this is a constructor not calldata
         args.skip_resolving = true;

@@ -47,9 +47,7 @@ pub(crate) async fn build_source(
     all_resolved_logs: &HashMap<String, ResolvedLog>,
     abi: &JsonAbi,
     storage_variables: &HashMap<String, StorageVariable>,
-    llm_postprocess: bool,
-    openrouter_api_key: String,
-    model: String,
+    annotation: Option<(&str, &str)>,
 ) -> Result<Option<String>> {
     // we can get the AnalyzerType from the first function, since they are all the same
     let analyzer_type = functions.first().map(|f| f.analyzer_type).unwrap_or(AnalyzerType::Yul);
@@ -148,11 +146,11 @@ pub(crate) async fn build_source(
         });
 
     // apply LLM postprocessing to the entire contract source
-    if llm_postprocess {
+    if let Some((openrouter_api_key, model)) = annotation {
         let postprocess_start = Instant::now();
         debug!("llm postprocessing entire contract source");
 
-        match annotate_contract(&source, &openrouter_api_key, &model).await {
+        match annotate_contract(&source, openrouter_api_key, model).await {
             Ok(annotated_source) => {
                 debug!("llm postprocessing contract took {:?}", postprocess_start.elapsed());
                 source = annotated_source;
@@ -594,9 +592,7 @@ mod tests {
             &HashMap::new(),
             &JsonAbi::new(),
             &HashMap::new(),
-            false,
-            String::new(),
-            String::new(),
+            None,
         )
         .await
         .expect("failed to build source")

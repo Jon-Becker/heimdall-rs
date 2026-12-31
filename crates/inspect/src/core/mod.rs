@@ -101,8 +101,7 @@ pub async fn inspect(args: InspectArgs) -> Result<InspectResult, Error> {
     let handles =
         transaction_logs.into_iter().map(<DecodedLog as async_convert::TryFrom<Log>>::try_from);
     let mut decoded_logs = try_join_all(handles).await?;
-    decoded_logs
-        .sort_by(|a, b| a.log_index.unwrap_or_default().cmp(&b.log_index.unwrap_or_default()));
+    decoded_logs.sort_by_key(|log| log.log_index.unwrap_or_default());
     let mut decoded_logs = VecDeque::from(decoded_logs);
     info!("decoded {} logs successfully", decoded_logs.len());
     debug!("decoding logs took {:?}", decode_log_time.elapsed());
