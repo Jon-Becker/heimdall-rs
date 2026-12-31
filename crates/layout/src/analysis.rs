@@ -2,7 +2,7 @@ use crate::{
     fields::{Fields, Part},
     memory::Memory,
     value::{
-        Load, Slots,
+        Index, Load, Slots,
         Value::{self, *},
     },
     LayoutResult, StorageKind,
@@ -96,6 +96,15 @@ impl Analysis {
                 if count == 0 {
                     return;
                 }
+                // A second load of the same calldata word starts as a fresh symbol.
+                // Intersect its bound with any live series before refining either copy.
+                let count = match index {
+                    Index::Calldata(_) => state.stack.iter().fold(count, |n, word| match word {
+                        Range(id, slots) if *id == index => n.min(slots.count),
+                        _ => n,
+                    }),
+                    Index::Instruction(_) => count,
+                };
                 for word in &mut state.stack {
                     match word {
                         Symbol(id) if *id == index => {

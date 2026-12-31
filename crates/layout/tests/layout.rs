@@ -220,6 +220,21 @@ fn nested_array_reuses_the_same_index_across_words() {
 }
 
 #[test]
+fn reloading_a_nested_array_index_keeps_the_tighter_bound() {
+    // uint8[4][2] at slot 7. Reload i from calldata after checking i < 2
+    // and computing the row address. Checking i < 4 cannot widen it.
+    let result = infer(concat!(
+        "600435 60028110 600b5700 5b 600701 ",
+        "600435 60048110 601a5700 5b 601f16 600802 9054901c 60ff16",
+    ));
+    let fields: Vec<_> =
+        result.variables.iter().map(|v| (v.slot.0[31], v.offset, v.width)).collect();
+    assert_eq!(fields, [(7, 0, 1), (8, 1, 1)]);
+    assert!(result.unresolved.is_empty());
+    assert!(!result.truncated);
+}
+
+#[test]
 fn nested_array_writes_require_both_bounds() {
     // sstore(7 + (row * 3 + column), 0)
     let result =
