@@ -92,22 +92,17 @@ impl Analysis {
             Dispatch(sel, on_jump) if on_jump == jump => {
                 state.selector.get_or_insert(sel);
             }
-            Bound(index, limit, on_jump) if on_jump == jump => {
-                if limit == 0 {
+            Bound(index, count, on_jump) if on_jump == jump => {
+                if count == 0 {
                     return;
                 }
                 for word in &mut state.stack {
                     match word {
                         Symbol(id) if *id == index => {
-                            *word =
-                                Range(index, Slots { start: U256::ZERO, count: limit, stride: 1 });
+                            *word = Range(index, Slots::bounded(count));
                         }
                         Range(id, slots) if *id == index => {
-                            if slots.start >= U256::from(limit) {
-                                return;
-                            }
-                            let left = limit - slots.start.to::<u16>();
-                            slots.count = slots.count.min(left.div_ceil(slots.stride));
+                            slots.count = slots.count.min(count);
                         }
                         _ => {}
                     }
@@ -196,8 +191,7 @@ impl Analysis {
         match op {
             PC => return Constant(U256::from(ins.pc)),
             CODESIZE => return Constant(U256::from(code.len())),
-            CALLDATALOAD if a.index() == Some(0) => return Calldata,
-            CALLDATALOAD => return Symbol(ins.pc),
+            CALLDATALOAD => return Value::symbol(ins.pc, a.index()),
             MLOAD => {
                 return match memory.load(a) {
                     Unknown if a.index() == Some(64) => Pointer(ins.pc, 0),
@@ -244,7 +238,7 @@ impl Analysis {
             _ if args.len() == 2 => {
                 let value = a.binary(op, b, &mut self.fields, selector);
                 return match (op, value) {
-                    (AND | MOD, Unknown) => Symbol(ins.pc),
+                    (AND | MOD, Unknown) => Value::symbol(ins.pc, None),
                     _ => value,
                 };
             }
@@ -284,8 +278,8 @@ impl Analysis {
                     return self.branch(program, id, state, dest, condition);
                 }
                 _ => {
-                    if let Some((index, variants)) = Value::partition(op, &state.stack[base..]) {
-                        for value in variants {
+                    if let Some(partitions) = Value::partitions(op, &state.stack[base..]) {
+                        for partition in partitions {
                             if self.pending.len() == MAX_PENDING {
                                 self.result.truncated = true;
                                 break;
@@ -294,9 +288,7 @@ impl Analysis {
                             variant.packed = true;
                             variant.resume = idx;
                             for word in &mut variant.stack {
-                                if *word == index {
-                                    *word = value;
-                                }
+                                partition.apply(word);
                             }
                             self.enqueue(id, variant);
                         }

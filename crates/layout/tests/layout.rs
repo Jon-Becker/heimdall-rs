@@ -113,6 +113,10 @@ fn follows_checked_array_indices_without_guessing_unbounded_slots() {
     let unknown = infer("600435 60060154");
     assert!(unknown.variables.is_empty());
     assert_eq!(unknown.unresolved, [6].into());
+    // The mask at pc 4 and the argument at calldata offset 4 are unrelated.
+    let masked = infer("33 61ffff16 600435 60028110 60105700 5b5054");
+    assert!(masked.variables.is_empty());
+    assert_eq!(masked.unresolved, [18].into());
 }
 
 #[test]
@@ -140,6 +144,10 @@ fn cycles_converge_and_large_expansions_are_reported() {
     let large = infer("600435 61ffff 8110 600c5700 5b54");
     assert!(large.truncated);
     assert!(!large.variables.is_empty() && large.variables.len() < 65535);
+    // Two 16-bit bounds must not materialize their entire product.
+    let nested = infer("600435 61ffff8110 600c5700 5b61ffff02 602435 61ffff8110 601d5700 5b0154");
+    assert!(nested.truncated);
+    assert_eq!(nested.variables.len(), large.variables.len());
 }
 
 #[test]
@@ -154,6 +162,90 @@ fn packed_array_keeps_the_remainder_of_the_final_word() {
     }
     assert!(result.unresolved.is_empty());
     assert_eq!(result, infer(code));
+}
+
+#[test]
+fn shared_decoder_keeps_nested_array_indices_distinct() {
+    // Both indices pass through the CALLDATALOAD at pc 12. Read uint8[2][2]
+    // as (sload(row) >> ((column & 31) * 8)) & 0xff.
+    let fields = |column| {
+        let result = infer(&format!(
+            "6007 6004 600b56 5b600f56 5b359056 5b6017 60{column:02x} 600b56 \
+             5b60028210 60205700 5b60028110 60295700 5b601f16 600802 9054901c 60ff16"
+        ));
+        assert!(result.unresolved.is_empty());
+        assert!(!result.truncated);
+        assert!(result.variables.iter().all(|v| v.reads == [49].into() && v.width == 1));
+        result.variables.iter().map(|v| (v.slot.0[31], v.offset)).collect::<Vec<_>>()
+    };
+    assert_eq!(fields(36), [(0, 0), (0, 1), (1, 0), (1, 1)]);
+    // Reading the same calldata word twice really does select only the diagonal.
+    assert_eq!(fields(4), [(0, 0), (1, 1)]);
+}
+
+#[test]
+fn nested_array_preserves_the_partial_word_in_each_row() {
+    // uint64[9][2] at slot 7. Each row spans three words with one element in the last.
+    let result = infer(concat!(
+        "600435 60028110 600b5700 5b 600302 600701 ",
+        "602435 60098110 601d5700 5b 8060021c 90910154 ",
+        "90 600316 604002 1c 67ffffffffffffffff 16",
+    ));
+    assert!(result.unresolved.is_empty());
+    assert!(!result.truncated);
+    assert_eq!(result.variables.len(), 18);
+    for (i, v) in result.variables.iter().enumerate() {
+        let (row, column) = (i / 9, i % 9);
+        assert_eq!(v.slot, B256::from(U256::from(7 + 3 * row + column / 4)));
+        assert_eq!((v.offset, v.width), ((column % 4) as u8 * 8, 8));
+    }
+}
+
+#[test]
+fn nested_array_reuses_the_same_index_across_words() {
+    // uint64[9][9] at slot 7, reading only a[i][i]. The second bounds check
+    // happens after the row address has already been scaled and shifted.
+    let result = infer(concat!(
+        "600435 60098110 600b5700 5b 80 600302 600701 90 ",
+        "60098110 601c5700 5b 8060021c 90910154 ",
+        "90 600316 604002 1c 67ffffffffffffffff 16",
+    ));
+    assert!(result.unresolved.is_empty());
+    assert!(!result.truncated);
+    assert_eq!(result.variables.len(), 9);
+    for (i, v) in result.variables.iter().enumerate() {
+        assert_eq!(v.slot, B256::from(U256::from(7 + 3 * i + i / 4)));
+        assert_eq!((v.offset, v.width), ((i % 4) as u8 * 8, 8));
+    }
+}
+
+#[test]
+fn nested_array_writes_require_both_bounds() {
+    // sstore(7 + (row * 3 + column), 0)
+    let result =
+        infer("5f 600435 60028110 600c5700 5b600302 602435 60038110 601b5700 5b0160070155");
+    assert!(result.unresolved.is_empty());
+    assert_eq!(result.variables.len(), 6);
+    for (i, v) in result.variables.iter().enumerate() {
+        assert_eq!(v.slot, B256::from(U256::from(7 + i)));
+        assert_eq!(v.writes, [32].into());
+        assert!(v.reads.is_empty());
+    }
+    let unbounded = infer("5f 600435 60028110 600c5700 5b600302 602435 0160070155");
+    assert!(unbounded.variables.is_empty());
+    assert_eq!(unbounded.unresolved, [23].into());
+}
+
+#[test]
+fn nested_array_operand_order_does_not_double_the_expansion() {
+    // Read the same 100 x 100 words as row + column and column + row.
+    let result = infer(concat!(
+        "600435 60648110 600b5700 5b606402 602435 60648110 601a5700 ",
+        "5b 8181015450 900154",
+    ));
+    assert!(!result.truncated);
+    assert_eq!(result.variables.len(), 10_000);
+    assert!(result.variables.iter().all(|v| v.reads.len() == 2));
 }
 
 #[test]

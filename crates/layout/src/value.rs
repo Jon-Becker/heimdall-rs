@@ -7,35 +7,80 @@ use crate::{
 use alloy::primitives::{Selector, U256};
 use heimdall_vm::core::opcodes::*;
 
-/// A single storage word or an affine series of words in a fixed array.
+/// Identify a known calldata word by offset, even inside a shared decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Index {
+    Calldata(u32),
+    Instruction(u32),
+}
+
+impl Index {
+    // A fixed calldata word is immutable, so two series with the same domain
+    // can be paired by position. A computed value may change on each visit to
+    // its instruction. For those, keep only the existing exact-copy relation.
+    fn aligned(self, a: Slots, b: Slots) -> bool {
+        match self {
+            Self::Calldata(_) => a.count == b.count,
+            Self::Instruction(_) => a == b,
+        }
+    }
+}
+
+/// A series of storage words, optionally repeated across rows of a fixed array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) struct Slots {
     pub start: U256,
     pub count: u16,
-    pub stride: u16,
+    stride: u16,
+    rows: u16,
+    row_stride: u16,
 }
 
 impl Slots {
-    fn div(self, id: usize, d: u16) -> Value {
+    // Canonicalize ADD so both operand orders share one expansion budget entry.
+    // Keep the strides separate since the last word of each row can be partial.
+    fn grid(a: Self, b: Self) -> Self {
+        let (inner, outer) =
+            if (a.stride, a.count) <= (b.stride, b.count) { (a, b) } else { (b, a) };
+        Self {
+            start: inner.start.wrapping_add(outer.start),
+            rows: outer.count,
+            row_stride: outer.stride,
+            ..inner
+        }
+    }
+
+    fn div(self, id: Index, d: u16) -> Value {
         if !self.stride.is_multiple_of(d) {
             return Unknown;
         }
         Range(id, Slots { start: self.start / U256::from(d), stride: self.stride / d, ..self })
     }
 
-    fn scale(self, id: usize, factor: u16) -> Value {
+    fn scale(self, id: Index, factor: u16) -> Value {
         let Some(stride) = self.stride.checked_mul(factor) else { return Unknown };
         Range(id, Slots { start: self.start.wrapping_mul(U256::from(factor)), stride, ..self })
     }
 
     pub(super) fn values(self) -> impl Iterator<Item = U256> {
-        (0..self.count).map(move |i| {
-            self.start.wrapping_add(U256::from(u32::from(i) * u32::from(self.stride)))
+        (0..self.rows).flat_map(move |r| {
+            let row = u64::from(r) * u64::from(self.row_stride);
+            (0..self.count).map(move |i| {
+                self.start.wrapping_add(U256::from(row + u64::from(i) * u64::from(self.stride)))
+            })
         })
     }
 
     pub(super) fn one(start: U256) -> Self {
-        Self { start, count: 1, stride: 1 }
+        Self { start, count: 1, stride: 1, rows: 1, row_stride: 0 }
+    }
+
+    pub(super) fn bounded(count: u16) -> Self {
+        Self { count, ..Self::one(U256::ZERO) }
+    }
+
+    pub(super) fn is_single(self) -> bool {
+        self.count == 1 && self.rows == 1
     }
 }
 
@@ -51,13 +96,15 @@ pub(super) enum Value {
     Constant(U256),
     Calldata,
     Signature,
-    /// An instruction producing an index, so DUPs share subsequent bounds checks.
-    Symbol(usize),
+    /// Copies of an index share subsequent bounds checks.
+    Symbol(Index),
     // A relative address, such as the free-memory pointer after a call.
     Pointer(usize, usize),
-    /// Index, exclusive upper bound and branch on which the check holds.
-    Bound(usize, u16, bool),
-    Range(usize, Slots),
+    /// Index, number of possible values and branch on which the check holds.
+    Bound(Index, u16, bool),
+    Range(Index, Slots),
+    /// A slot address formed from two independently bounded indices.
+    Grid(Slots),
     /// Whether the true or false successor enters this function.
     Dispatch(Selector, bool),
     /// A hash-derived address retains the outermost container.
@@ -70,44 +117,70 @@ pub(super) enum Value {
 
 use Value::*;
 
+/// One residue class of a packed index. All expressions derived from the
+/// same index must select the same positions, even after scaling or adding a base.
+pub(super) struct Partition {
+    index: Index,
+    input: Slots,
+    offset: u16,
+    step: u16,
+}
+
+impl Partition {
+    pub(super) fn apply(&self, word: &mut Value) {
+        let Range(id, slots) = *word else { return };
+        if id != self.index || !id.aligned(slots, self.input) {
+            return;
+        }
+        let offset = u32::from(self.offset) * u32::from(slots.stride);
+        let start = slots.start.wrapping_add(U256::from(offset));
+        let count = (slots.count - self.offset).div_ceil(self.step);
+        *word = if count == 1 {
+            Constant(start)
+        } else {
+            slots
+                .stride
+                .checked_mul(self.step)
+                .map_or(Unknown, |stride| Range(id, Slots { start, count, stride, ..slots }))
+        };
+    }
+}
+
 impl Value {
+    pub(super) fn symbol(pc: usize, calldata_offset: Option<usize>) -> Self {
+        let id = match calldata_offset {
+            Some(0) => return Calldata,
+            Some(offset) => u32::try_from(offset).map(Index::Calldata),
+            None => u32::try_from(pc).map(Index::Instruction),
+        };
+        id.map_or(Unknown, Symbol)
+    }
+
     // Splitting by the number of elements per word preserves the correlation
     // between a packed index's quotient (word) and remainder (byte offset).
-    pub(super) fn partition(
-        op: u8,
-        operands: &[Self],
-    ) -> Option<(Self, impl Iterator<Item = Self>)> {
+    pub(super) fn partitions(op: u8, operands: &[Self]) -> Option<impl Iterator<Item = Partition>> {
         let &[b, a] = operands else {
             return None;
         };
-        let (index, n) = match (op, a, b) {
-            (DIV | MOD, v @ Range(..), Constant(n)) if n <= U256::from(32) => (v, n.to::<u16>()),
-            (SHR, Constant(n), v @ Range(..)) if n <= U256::from(5) => (v, 1u16 << n.to::<u16>()),
-            (AND, Constant(n), v @ Range(..)) | (AND, v @ Range(..), Constant(n))
+        let (index, input, n) = match (op, a, b) {
+            (DIV | MOD, Range(id, slots), Constant(n)) if n <= U256::from(32) => {
+                (id, slots, n.to::<u16>())
+            }
+            (SHR, Constant(n), Range(id, slots)) if n <= U256::from(5) => {
+                (id, slots, 1u16 << n.to::<u16>())
+            }
+            (AND, Constant(n), Range(id, slots)) | (AND, Range(id, slots), Constant(n))
                 if n < U256::from(32) =>
             {
-                (v, 1u16 << n.bit_len())
+                (id, slots, 1u16 << n.bit_len())
             }
             _ => return None,
         };
-        let Range(symbol, slots) = index else {
-            return None;
-        };
-        if n <= 1 || slots.stride.is_multiple_of(n) {
+        if n <= 1 || input.stride.is_multiple_of(n) {
             return None;
         }
-        let factor = if n.is_multiple_of(slots.stride) { n / slots.stride } else { n };
-        let stride = slots.stride.checked_mul(factor)?;
-        let variants = (0..factor.min(slots.count)).map(move |i| {
-            let start = slots.start.wrapping_add(U256::from(i * slots.stride));
-            let count = (slots.count - i).div_ceil(factor);
-            if count == 1 {
-                Constant(start)
-            } else {
-                Range(symbol, Slots { start, count, stride })
-            }
-        });
-        Some((index, variants))
+        let step = if n.is_multiple_of(input.stride) { n / input.stride } else { n };
+        Some((0..step.min(input.count)).map(move |offset| Partition { index, input, offset, step }))
     }
 
     pub(super) fn index(self) -> Option<usize> {
@@ -121,7 +194,7 @@ impl Value {
     pub(super) fn location(self) -> Option<(Slots, StorageKind)> {
         match self {
             Constant(slot) => Some((Slots::one(slot), StorageKind::Scalar)),
-            Range(_, slots) => Some((slots, StorageKind::Scalar)),
+            Range(_, slots) | Grid(slots) => Some((slots, StorageKind::Scalar)),
             Key(slot, kind) => Some((Slots::one(slot), kind)),
             _ => None,
         }
@@ -202,11 +275,17 @@ impl Value {
     ) -> Self {
         match (op, self, b) {
             (_, Constant(a), Constant(b)) => fold(op, a, b),
-            (LT, Symbol(arg) | Range(arg, _), Constant(n)) |
-            (GT, Constant(n), Symbol(arg) | Range(arg, _))
-                if n <= U256::from(u16::MAX) =>
-            {
-                Bound(arg, n.to::<u16>(), true)
+            (LT, value, Constant(n)) | (GT, Constant(n), value) if n <= U256::from(u16::MAX) => {
+                // Only the compared expression is constrained by n. Other copies of
+                // this index may already be scaled by a row stride or include a base.
+                match value {
+                    Symbol(id) => Bound(id, n.to::<u16>(), true),
+                    Range(id, slots) => {
+                        let left = n.saturating_sub(slots.start).to::<u16>();
+                        Bound(id, slots.count.min(left.div_ceil(slots.stride)), true)
+                    }
+                    _ => Unknown,
+                }
             }
             (EQ | XOR | SUB, Signature, Constant(n)) | (EQ | XOR | SUB, Constant(n), Signature)
                 if n.bit_len() <= 32 =>
@@ -302,6 +381,20 @@ impl Value {
                 fold(op, U256::from(a), U256::from(b))
             }
             (ADD, key @ Key(..), _) | (ADD, _, key @ Key(..)) => key,
+            // a[i][i] walks a single series, advancing both dimensions together.
+            (ADD, Range(x, a), Range(y, b)) if x == y => {
+                if !x.aligned(a, b) {
+                    return Unknown;
+                }
+                let Some(stride) = a.stride.checked_add(b.stride) else { return Unknown };
+                let start = a.start.wrapping_add(b.start);
+                Range(x, Slots { start, stride, ..a })
+            }
+            (ADD, Range(_, a), Range(_, b)) => Grid(Slots::grid(a, b)),
+            (ADD, Grid(mut slots), Constant(n)) | (ADD, Constant(n), Grid(mut slots)) => {
+                slots.start = slots.start.wrapping_add(n);
+                Grid(slots)
+            }
             (ADD, Range(id, mut slots), Constant(n)) | (ADD, Constant(n), Range(id, mut slots)) => {
                 slots.start = slots.start.wrapping_add(n);
                 Range(id, slots)
