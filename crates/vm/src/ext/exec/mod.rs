@@ -18,7 +18,7 @@ use crate::{
         },
     },
 };
-use eyre::Result;
+use eyre::{ensure, Result};
 use hashbrown::HashMap;
 use heimdall_common::utils::strings::decode_hex;
 use std::time::Instant;
@@ -44,7 +44,10 @@ pub struct VMTrace {
 }
 
 impl VM {
-    /// Run symbolic execution on a given function selector within a contract
+    /// Trace a selector from its zero-based bytecode entry point.
+    ///
+    /// Dispatch and symbolic execution share one deadline. Return an error if dispatch
+    /// terminates or times out before reaching the requested instruction.
     pub fn symbolic_exec_selector(
         &mut self,
         selector: &str,
@@ -53,21 +56,18 @@ impl VM {
     ) -> Result<(VMTrace, u32)> {
         self.calldata = decode_hex(selector)?;
 
-        // step through the bytecode until we reach the entry point
-        while self.bytecode.len() >= self.instruction as usize && (self.instruction <= entry_point)
-        {
-            match self.step() {
-                Ok(_) => {}
-                Err(e) => {
-                    warn!("failed to reach entry point for selector 0x{}: {:?}", selector, e);
-                    return Err(e);
-                }
-            }
-
-            // this shouldn't be necessary, but it's safer to have it
-            if self.exitcode != 255 || !self.returndata.is_empty() {
-                break;
-            }
+        // Jump destinations are zero-based and the VM instruction pointer is one-based.
+        // A dispatcher can call a helper past the target and then jump back to it.
+        let len = self.bytecode.len() as u128;
+        ensure!(entry_point < len, "entry point outside bytecode");
+        while self.instruction != entry_point + 1 {
+            ensure!((1..=len).contains(&self.instruction), "dispatcher left bytecode");
+            ensure!(Instant::now() < timeout, "selector dispatch timed out");
+            self.step()?;
+            ensure!(
+                self.exitcode == 255 && self.returndata.is_empty(),
+                "dispatcher exited before entry point"
+            );
         }
 
         trace!("beginning symbolic execution for selector 0x{}", selector);
@@ -396,5 +396,35 @@ impl VM {
 
 #[cfg(test)]
 mod tests {
-    // TODO: add tests for symbolic execution & recursive_map
+    use super::*;
+    use std::time::Duration;
+
+    fn vm(code: &[u8]) -> VM {
+        VM::new(code, &[], Default::default(), Default::default(), Default::default(), 0, u128::MAX)
+    }
+
+    #[test]
+    fn dispatcher_can_call_a_helper_beyond_the_entry_point() {
+        // Push return PC 5, jump to the helper at PC 9, then jump back to PC 5.
+        let mut vm = vm(&[0x60, 5, 0x60, 9, 0x56, 0x5b, 0x60, 1, 0, 0x5b, 0x56]);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (trace, _) = vm.symbolic_exec_selector("12345678", 5, deadline).unwrap();
+        assert_eq!(trace.instruction, 6);
+        assert_eq!(trace.operations[0].last_instruction.instruction, 6);
+        assert_eq!(trace.operations.len(), 3);
+    }
+
+    #[test]
+    fn unreachable_entry_does_not_start_a_trace_elsewhere() {
+        let mut vm = vm(&[0, 0x5b, 0]);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(vm.symbolic_exec_selector("12345678", 1, deadline).is_err());
+        assert!(vm.symbolic_exec_selector("12345678", u128::MAX, deadline).is_err());
+    }
+
+    #[test]
+    fn dispatch_obeys_the_symbolic_execution_deadline() {
+        let mut vm = vm(&[0x5b, 0x60, 0, 0x56, 0x5b, 0]);
+        assert!(vm.symbolic_exec_selector("12345678", 4, Instant::now()).is_err());
+    }
 }
