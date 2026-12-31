@@ -177,11 +177,7 @@ pub fn extcodecopy(
 
     // Safely convert U256 to usize
     let dest_offset: usize = dest_offset.try_into().unwrap_or(0);
-    let mut size: usize = size.try_into().unwrap_or(256);
-    size = size.max(256);
-
-    let mut value = Vec::with_capacity(size);
-    value.fill(0xff);
+    let size: usize = size.try_into().unwrap_or(256);
 
     // consume dynamic gas
     let minimum_word_size = size.div_ceil(32) as u128;
@@ -194,10 +190,11 @@ pub fn extcodecopy(
         vm.consume_gas(100);
     }
 
+    // the source contents are unknown, so the destination is zero-filled
     vm.memory.store_with_opcode(
         dest_offset,
         size,
-        &value,
+        &[],
         #[cfg(feature = "experimental")]
         operation,
     );
@@ -223,18 +220,16 @@ pub fn returndatacopy(
     let dest_offset: usize = dest_offset.try_into().unwrap_or(0);
     let size: usize = size.try_into().unwrap_or(256);
 
-    let mut value = Vec::with_capacity(size);
-    value.fill(0xff);
-
     // consume dynamic gas
     let minimum_word_size = size.div_ceil(32) as u128;
     let gas_cost = 3 * minimum_word_size + vm.memory.expansion_cost(dest_offset, size);
     vm.consume_gas(gas_cost);
 
+    // the source contents are unknown, so the destination is zero-filled
     vm.memory.store_with_opcode(
         dest_offset,
         size,
-        &value,
+        &[],
         #[cfg(feature = "experimental")]
         operation,
     );

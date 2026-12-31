@@ -1,6 +1,6 @@
 use std::ops::{Shl, Shr};
 
-use alloy::primitives::{I256, U256};
+use alloy::primitives::U256;
 use eyre::Result;
 use heimdall_common::utils::strings::sign_uint;
 
@@ -79,7 +79,7 @@ pub fn sar(vm: &mut VM, operation: WrappedOpcode) -> Result<()> {
     let a = vm.stack.pop()?;
     let b = vm.stack.pop()?;
     let usize_a: usize = a.value.try_into().unwrap_or(usize::MAX);
-    let result = if !b.value.is_zero() { sign_uint(b.value).shr(usize_a) } else { I256::ZERO };
+    let result = sign_uint(b.value).asr(usize_a);
     vm.push_with_optimization_signed(result, &a, &b, operation);
     Ok(())
 }

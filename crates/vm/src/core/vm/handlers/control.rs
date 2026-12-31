@@ -104,7 +104,8 @@ pub fn jumpdest() -> Result<()> {
 
 /// PC - Get the value of the program counter prior to the increment
 pub fn pc(vm: &mut VM, operation: WrappedOpcode) -> Result<()> {
-    vm.stack.push(U256::from(vm.instruction), operation);
+    // `vm.instruction` is one-based and has already advanced past this opcode
+    vm.stack.push(U256::from(vm.instruction - 2), operation);
     Ok(())
 }
 

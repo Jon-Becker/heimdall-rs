@@ -242,6 +242,22 @@ impl VM {
         self.stack.push(result, simplified_operation);
     }
 
+    /// Push with optimization for three operands
+    pub(crate) fn push_with_optimization_ternary(
+        &mut self,
+        result: U256,
+        a: &StackFrame,
+        b: &StackFrame,
+        c: &StackFrame,
+        operation: WrappedOpcode,
+    ) {
+        if (opcodes::PUSH0..=opcodes::PUSH32).contains(&c.operation.opcode) {
+            self.push_with_optimization(result, a, b, operation);
+        } else {
+            self.stack.push(result, operation);
+        }
+    }
+
     /// Push with optimization for single operand
     pub(crate) fn push_with_optimization_single(
         &mut self,
@@ -845,6 +861,16 @@ mod tests {
     }
 
     #[test]
+    fn test_signed_division_overflow() {
+        // MIN / -1 wraps to MIN, and MIN % -1 is 0.
+        let mut vm = new_test_vm("0x5f19600160ff1b055f19600160ff1b07");
+        vm.execute().expect("execution failed!");
+
+        assert_eq!(vm.stack.peek(1).value, U256::from(1) << 255);
+        assert_eq!(vm.stack.peek(0).value, U256::ZERO);
+    }
+
+    #[test]
     fn test_mod() {
         let mut vm = new_test_vm("0x6003600a066005601106");
         vm.execute().expect("execution failed!");
@@ -917,6 +943,19 @@ mod tests {
     }
 
     #[test]
+    fn test_modular_arithmetic_folds_only_with_constant_modulus() {
+        for opcode in [opcodes::ADDMOD, opcodes::MULMOD] {
+            let mut vm = new_test_vm(&format!("0x5f356014600a{opcode:02x}"));
+            vm.execute().expect("execution failed!");
+            assert_eq!(vm.stack.peek(0).operation.opcode, opcode);
+
+            let mut vm = new_test_vm(&format!("0x60076014600a{opcode:02x}"));
+            vm.execute().expect("execution failed!");
+            assert_eq!(vm.stack.peek(0).operation.opcode, opcodes::PUSH32);
+        }
+    }
+
+    #[test]
     fn test_exp() {
         let mut vm = new_test_vm("0x6002600a0a600260020a");
         vm.execute().expect("execution failed!");
@@ -936,6 +975,14 @@ mod tests {
                 .expect("failed to parse hex")
         );
         assert_eq!(vm.stack.peek(0).value, U256::from_str("0x7f").expect("failed to parse hex"));
+    }
+
+    #[test]
+    fn test_signextend_large_index() {
+        let mut vm = new_test_vm("0x60ff600160fd1b0b");
+        vm.execute().expect("execution failed!");
+
+        assert_eq!(vm.stack.peek(0).value, U256::from(0xff));
     }
 
     #[test]
@@ -1117,6 +1164,16 @@ mod tests {
     }
 
     #[test]
+    fn test_sar_negative() {
+        // -64 >> 3 == -8, and -64 >> 256 == -1
+        let mut vm = new_test_vm("0x603f1960031d603f196101001d");
+        vm.execute().expect("execution failed!");
+
+        assert_eq!(vm.stack.peek(1).value, !U256::from(7));
+        assert_eq!(vm.stack.peek(0).value, U256::MAX);
+    }
+
+    #[test]
     fn test_sha3() {
         let mut vm = new_test_vm(
             "0x7fffffffff000000000000000000000000000000000000000000000000000000006000526004600020",
@@ -1217,6 +1274,24 @@ mod tests {
             decode_hex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF")
                 .expect("failed to parse hex")
         );
+    }
+
+    #[test]
+    fn test_extcodecopy_preserves_adjacent_memory() {
+        let mut vm = new_test_vm("0x5f1960205260205f5f5f3c602051");
+        vm.execute().expect("execution failed!");
+
+        assert_eq!(vm.stack.peek(0).value, U256::MAX);
+    }
+
+    #[test]
+    fn test_external_copy_with_huge_size_runs_out_of_gas() {
+        for bytecode in ["0x67ffffffffffffffff5f5f3e", "0x67ffffffffffffffff5f5f5f3c"] {
+            let mut vm = new_test_vm(bytecode);
+            vm.execute().expect("execution failed!");
+
+            assert_eq!(vm.exitcode, 9, "{bytecode}");
+        }
     }
 
     #[test]
@@ -1468,7 +1543,16 @@ mod tests {
         );
 
         // PC test
-        assert_eq!(vm.stack.peek(0).value, U256::from_str("0x07").expect("failed to parse hex"));
+        assert_eq!(vm.stack.peek(0).value, U256::from_str("0x05").expect("failed to parse hex"));
+    }
+
+    #[test]
+    fn test_pc_relative_return_address() {
+        // Vyper internal call: PUSH1 0x06, PC, ADD, PUSH2 <callee>, JUMP, JUMPDEST
+        let mut vm = new_test_vm("0x6006580161000a565b005b56");
+        vm.execute().expect("execution failed!");
+
+        assert_eq!(vm.exitcode, 10);
     }
 
     #[test]

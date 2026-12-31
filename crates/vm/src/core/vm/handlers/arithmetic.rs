@@ -53,7 +53,7 @@ pub fn sdiv(vm: &mut VM, operation: WrappedOpcode) -> Result<()> {
     let numerator = vm.stack.pop()?;
     let denominator = vm.stack.pop()?;
     let result = if !denominator.value.is_zero() {
-        sign_uint(numerator.value).div(sign_uint(denominator.value))
+        sign_uint(numerator.value).wrapping_div(sign_uint(denominator.value))
     } else {
         I256::ZERO
     };
@@ -75,7 +75,7 @@ pub fn smod(vm: &mut VM, operation: WrappedOpcode) -> Result<()> {
     let a = vm.stack.pop()?;
     let modulus = vm.stack.pop()?;
     let result = if !modulus.value.is_zero() {
-        sign_uint(a.value).rem(sign_uint(modulus.value))
+        sign_uint(a.value).wrapping_rem(sign_uint(modulus.value))
     } else {
         I256::ZERO
     };
@@ -90,7 +90,7 @@ pub fn addmod(vm: &mut VM, operation: WrappedOpcode) -> Result<()> {
     let modulus = vm.stack.pop()?;
     let result =
         if !modulus.value.is_zero() { a.value.add_mod(b.value, modulus.value) } else { U256::ZERO };
-    vm.push_with_optimization(result, &a, &b, operation);
+    vm.push_with_optimization_ternary(result, &a, &b, &modulus, operation);
     Ok(())
 }
 
@@ -101,7 +101,7 @@ pub fn mulmod(vm: &mut VM, operation: WrappedOpcode) -> Result<()> {
     let modulus = vm.stack.pop()?;
     let result =
         if !modulus.value.is_zero() { a.value.mul_mod(b.value, modulus.value) } else { U256::ZERO };
-    vm.push_with_optimization(result, &a, &b, operation);
+    vm.push_with_optimization_ternary(result, &a, &b, &modulus, operation);
     Ok(())
 }
 
@@ -125,7 +125,7 @@ pub fn signextend(vm: &mut VM, operation: WrappedOpcode) -> Result<()> {
     let x = vm.stack.pop()?.value;
     let b = vm.stack.pop()?.value;
 
-    let t = x * U256::from(8u32) + U256::from(7u32);
+    let t = x.saturating_mul(U256::from(8u32)).saturating_add(U256::from(7u32));
     let sign_bit = U256::from(1u32) << t;
 
     // (b & sign_bit - 1) - (b & sign_bit)
