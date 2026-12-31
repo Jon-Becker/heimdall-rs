@@ -8,6 +8,91 @@ mod integration_tests {
     use heimdall_decompiler::{decompile, DecompilerArgs, DecompilerArgsBuilder, HardFork};
     use serde_json::Value;
 
+    async fn decompile_return(body: &str, yul: bool) -> heimdall_decompiler::DecompileResult {
+        // Dispatch selector 0x12345678 to the body at byte 16.
+        let args = DecompilerArgsBuilder::new()
+            .target(format!("5f3560e01c631234567814600f57005b{body}"))
+            .skip_resolving(true)
+            .include_solidity(!yul)
+            .include_yul(yul)
+            .build()
+            .unwrap();
+        decompile(args).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn legacy_packed_read_matches_shift_without_rewriting_signed_division() {
+        // Read two bytes at offset 1 in slot 3 via DIV or SHR, then return the field.
+        let legacy = "6101006003540461ffff165f5260205ff3";
+        let shifted = "60035460081c61ffff165f5260205ff3";
+        let source = decompile_return(legacy, false).await.source.unwrap();
+        assert!(source.contains("uint16 public unresolved_12345678; // storage slot: 0x03"));
+        assert_eq!(source, decompile_return(shifted, false).await.source.unwrap());
+
+        // The outer DIV by one simplifies away. The remaining SDIV must stay signed.
+        let signed = decompile_return("6001610100600354050461ffff165f5260205ff3", false).await;
+        assert!(signed.source.unwrap().contains(" / 0x0100"));
+        let yul = decompile_return(legacy, true).await.source.unwrap();
+        assert!(yul.contains("div(sload(0x03), 0x0100)"));
+    }
+
+    #[tokio::test]
+    async fn empty_returns_have_no_abi_output_or_constant_declaration() {
+        for body in [
+            "5f5ff3",               // return(0, 0) with PUSH0
+            "60006000f3",           // return(0, 0) with PUSH1
+            "604051805f01035ff3",   // let p := mload(64), return(0, sub(add(0, p), p))
+            "604051805f9001035ff3", // same pointer with add(p, 0)
+            "60405180035ff3",       // sub(p, p) without the ADD
+        ] {
+            let result = decompile_return(body, false).await;
+            assert!(result.abi.functions["Unresolved_12345678"][0].outputs.is_empty());
+            let source = result.source.unwrap();
+            assert!(source.contains("function Unresolved_12345678()"));
+            assert!(source.contains("return;"));
+            assert!(!source.contains("returns ("));
+        }
+        let yul = decompile_return("5f5ff3", true).await;
+        assert!(yul.abi.functions["Unresolved_12345678"][0].outputs.is_empty());
+        assert!(yul.source.unwrap().contains("return(0, 0)"));
+    }
+
+    #[tokio::test]
+    async fn simulated_zero_or_one_empty_branch_keeps_possible_output() {
+        for body in [
+            "6004355ff3",                           // return(0, calldataload(4))
+            "6040516004356040526040515f01035ff3",   // mload(64) before and after a write
+            "6004356019575f5ff35b60015f5260205ff3", // one empty and one full-word return
+            "600435601e5760015f5260205ff35b5f5ff3", // same returns in the opposite order
+        ] {
+            let result = decompile_return(body, false).await;
+            assert_eq!(result.abi.functions["Unresolved_12345678"][0].outputs.len(), 1, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn getter_before_its_dispatcher_excludes_fallthrough_writes() {
+        // Jump to the dispatcher at PC 13. The matching branch jumps back to the getter
+        // at PC 3. Only the fallthrough path reads an argument and writes to slot 0.
+        let code = concat!(
+            "600d56",
+            "5b6001545f5260205ff3",
+            "5b5f3560e01c631234567814600357",
+            "6004355f5500",
+        );
+        let args = DecompilerArgsBuilder::new()
+            .target(code.to_owned())
+            .skip_resolving(true)
+            .include_solidity(true)
+            .build()
+            .unwrap();
+        let result = decompile(args).await.unwrap();
+        let getter = &result.abi.functions["Unresolved_12345678"][0];
+        assert!(getter.inputs.is_empty());
+        assert_eq!(getter.outputs.len(), 1);
+        assert_eq!(getter.state_mutability, alloy_json_abi::StateMutability::View);
+    }
+
     #[tokio::test]
     async fn test_decompile_precompile() {
         let rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| {
