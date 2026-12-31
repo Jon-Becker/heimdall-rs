@@ -23,10 +23,10 @@ The default table has one row per field and known selector. `?` means the access
 `variables` is ordered by slot and byte offset. Each entry includes
 
 - `slot`, the full 32-byte root as hex, and `offset` and `width` in bytes counted from the least significant end.
-- `kind`, one of `scalar`, `mapping`, `dynamic_array` or `bytes`. Strings share the `bytes` encoding. Nested containers are grouped under their outermost root.
+- `kind`, one of `scalar`, `mapping`, `dynamic_array` or `bytes`. Strings share the `bytes` encoding. Nested containers are grouped under their outermost root. Fixed arrays can yield multiple fields.
 - `readers` and `writers`, sorted four-byte selectors. `reads` and `writes` are byte offsets of the contributing `SLOAD` and `SSTORE` instructions, including accesses without a selector.
 
-`unresolved` lists instruction offsets where a storage key or jump target was unknown on at least one path. `truncated` indicates that a work or queue limit was reached. Both can accompany useful partial results.
+`unresolved` lists instruction offsets where a storage key or jump target was unknown on at least one path. `truncated` indicates that a work, queue or array expansion limit was reached. Both can accompany useful partial results.
 
 ## Rust API
 

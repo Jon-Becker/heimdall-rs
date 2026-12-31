@@ -2,7 +2,7 @@ use crate::{
     fields::{Fields, Part},
     memory::Memory,
     value::{
-        Load,
+        Load, Slots,
         Value::{self, *},
     },
     LayoutResult, StorageKind,
@@ -24,13 +24,18 @@ use std::{
 // also bounds the total size of the snapshots retained during widening.
 const MAX_WORK: usize = 1_000_000;
 const MAX_PENDING: usize = 1024;
+// Keep more concrete variants at storage operations to handle fixed arrays.
 const WIDEN_AFTER: usize = 8;
+const MAX_INDICES: usize = 32;
 
 #[derive(Clone, Default, Hash)]
 struct State {
     stack: Vec<Value>,
     memory: Memory,
     selector: Option<Selector>,
+    // Resume at the operation that split a packed array into byte offsets.
+    resume: usize,
+    packed: bool,
 }
 
 #[derive(Default)]
@@ -83,10 +88,32 @@ impl Analysis {
     }
 
     fn successor(&mut self, block: BlockId, mut state: State, condition: Value, jump: bool) {
-        if let Dispatch(sel, on_jump) = condition {
-            if on_jump == jump {
+        match condition {
+            Dispatch(sel, on_jump) if on_jump == jump => {
                 state.selector.get_or_insert(sel);
             }
+            Bound(index, limit, on_jump) if on_jump == jump => {
+                if limit == 0 {
+                    return;
+                }
+                for word in &mut state.stack {
+                    match word {
+                        Symbol(id) if *id == index => {
+                            *word =
+                                Range(index, Slots { start: U256::ZERO, count: limit, stride: 1 });
+                        }
+                        Range(id, slots) if *id == index => {
+                            if slots.start >= U256::from(limit) {
+                                return;
+                            }
+                            let left = limit - slots.start.to::<u16>();
+                            slots.count = slots.count.min(left.div_ceil(slots.stride));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
         self.enqueue(block, state);
     }
@@ -179,8 +206,14 @@ impl Analysis {
             }
             MSTORE => {
                 if a.index() == Some(0) {
-                    if let Constant(n) = b {
-                        self.fields.literal(n);
+                    match b {
+                        Constant(n) => self.fields.literal(n),
+                        Range(_, keys) if keys.count <= 32 => {
+                            for key in keys.values() {
+                                self.fields.literal(key);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 memory.store(a, b, 32);
@@ -221,7 +254,8 @@ impl Analysis {
     }
 
     fn visit(&mut self, program: &Program, id: BlockId, mut state: State) {
-        for ins in program.block_instructions(id) {
+        let start = std::mem::take(&mut state.resume);
+        for (idx, ins) in program.block_instructions(id).iter().enumerate().skip(start) {
             let op = ins.opcode;
             let info = OpCodeInfo::from(op);
             let len = state.stack.len();
@@ -250,6 +284,24 @@ impl Analysis {
                     return self.branch(program, id, state, dest, condition);
                 }
                 _ => {
+                    if let Some((index, variants)) = Value::partition(op, &state.stack[base..]) {
+                        for value in variants {
+                            if self.pending.len() == MAX_PENDING {
+                                self.result.truncated = true;
+                                break;
+                            }
+                            let mut variant = state.clone();
+                            variant.packed = true;
+                            variant.resume = idx;
+                            for word in &mut variant.stack {
+                                if *word == index {
+                                    *word = value;
+                                }
+                            }
+                            self.enqueue(id, variant);
+                        }
+                        return;
+                    }
                     // Even unmodelled operations obey the VM's stack effects.
                     let value = self.evaluate(
                         ins,
@@ -307,8 +359,20 @@ pub fn analyze(code: &[u8]) -> LayoutResult {
             }
         }
         let visit = visits
-            .entry((id, state.selector, state.stack.len(), returns.finish()))
-            .or_insert(Visits { remaining: WIDEN_AFTER, ..Visits::default() });
+            .entry((id, state.resume, state.selector, state.stack.len(), returns.finish()))
+            .or_insert_with(|| Visits {
+                remaining: if state.packed ||
+                    program
+                        .block_instructions(id)
+                        .iter()
+                        .any(|inst| matches!(inst.opcode, SLOAD | SSTORE))
+                {
+                    MAX_INDICES
+                } else {
+                    WIDEN_AFTER
+                },
+                ..Visits::default()
+            });
         if !visit.merge(&mut state) {
             continue;
         }
@@ -319,6 +383,6 @@ pub fn analyze(code: &[u8]) -> LayoutResult {
         }
         analysis.visit(&program, id, state);
     }
-    analysis.result.variables = analysis.fields.finish();
+    analysis.result.variables = analysis.fields.finish(&mut analysis.result.truncated);
     analysis.result
 }
