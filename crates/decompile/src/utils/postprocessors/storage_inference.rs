@@ -166,7 +166,7 @@ pub(crate) fn storage_inference_postprocessor(
         resolve_keccak(expr, state);
         if let Expr::StorageAccess(path) = expr {
             if let StoragePath::Slot { slot } = &**path {
-                *path = Box::new(path_from_slot(*slot.clone()));
+                **path = path_from_slot(*slot.clone());
             }
         }
         if let Some(path) = packed_path(expr) {

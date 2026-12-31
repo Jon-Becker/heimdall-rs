@@ -88,21 +88,9 @@ async fn decode_multicall_item(
 
     for item in tuple_items {
         match item {
-            DynSolValue::Address(addr) => {
-                if target.is_none() {
-                    target = Some(format!("{addr:?}"));
-                }
-            }
-            DynSolValue::Uint(val, _) => {
-                if value.is_none() {
-                    value = Some(val.to_string());
-                }
-            }
-            DynSolValue::Bytes(data) => {
-                if calldata.is_none() {
-                    calldata = Some(data.clone());
-                }
-            }
+            DynSolValue::Address(addr) if target.is_none() => target = Some(format!("{addr:?}")),
+            DynSolValue::Uint(val, _) if value.is_none() => value = Some(val.to_string()),
+            DynSolValue::Bytes(data) if calldata.is_none() => calldata = Some(data.clone()),
             _ => {}
         }
     }
