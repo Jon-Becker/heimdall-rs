@@ -4,9 +4,13 @@ use clap::{ArgAction, Args, ValueEnum};
 use heimdall_cache::CacheArgs;
 use heimdall_config::ConfigArgs;
 use heimdall_core::{
-    heimdall_cfg::CfgArgs, heimdall_decoder::DecodeArgs, heimdall_decompiler::DecompilerArgs,
-    heimdall_disassembler::DisassemblerArgs, heimdall_dump::DumpArgs,
-    heimdall_inspect::InspectArgs, heimdall_layout::LayoutArgs,
+    heimdall_cfg::CfgArgs,
+    heimdall_decoder::DecodeArgs,
+    heimdall_decompiler::DecompilerArgs,
+    heimdall_disassembler::DisassemblerArgs,
+    heimdall_dump::DumpArgs,
+    heimdall_inspect::InspectArgs,
+    heimdall_layout::{LayoutArgs, LayoutView},
 };
 use heimdall_tracing::{
     tracing_subscriber::filter::Directive, FileWorkerGuard, HeimdallTracer, LayerInfo, LogFormat,
@@ -57,7 +61,13 @@ pub(crate) enum Subcommands {
     Dump(DumpArgs),
 
     #[clap(name = "layout", about = "Infer persistent storage layout from runtime bytecode")]
-    Layout(LayoutArgs),
+    Layout {
+        #[clap(flatten)]
+        cmd: LayoutArgs,
+        /// Choose how to present storage observations.
+        #[clap(long, value_enum, default_value_t)]
+        view: LayoutView,
+    },
 
     #[clap(
         name = "inspect",

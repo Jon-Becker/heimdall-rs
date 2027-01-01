@@ -9,12 +9,14 @@ mod fields;
 mod interfaces;
 mod memory;
 mod value;
+mod view;
 
 use alloy::primitives::Address;
 use heimdall_common::ether::{bytecode::get_bytecode_from_target, rpc::get_code};
 
 pub use analysis::analyze;
 pub use interfaces::{LayoutArgs, LayoutArgsBuilder, LayoutResult, StorageKind, StorageVariable};
+pub use view::{FieldLayout, LayoutView, SlotEvidence, SlotRole};
 
 /// Failure to load runtime bytecode for storage layout analysis.
 #[derive(Debug, thiserror::Error)]

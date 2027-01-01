@@ -28,13 +28,13 @@ async fn main() -> Result<()> {
     let args = Arguments::parse();
 
     // Keep machine-readable layout output free of log lines.
-    if !matches!(&args.sub, Subcommands::Layout(cmd) if cmd.json && cmd.output == "print") {
+    if !matches!(&args.sub, Subcommands::Layout { cmd, .. } if cmd.json && cmd.output == "print") {
         let _ = args.logs.init_tracing();
     }
 
     // spawn a new tokio runtime to get remote version while the main runtime is running
     let current_version = current_version();
-    let remote_ver = if matches!(args.sub, Subcommands::Layout(_)) {
+    let remote_ver = if matches!(args.sub, Subcommands::Layout { .. }) {
         // Layout analysis of local inputs should work offline.
         None
     } else if current_version.is_nightly() {
@@ -225,11 +225,11 @@ async fn main() -> Result<()> {
             }
         }
 
-        Subcommands::Layout(mut cmd) => {
+        Subcommands::Layout { mut cmd, view } => {
             if cmd.rpc_url.is_empty() {
                 cmd.rpc_url = configuration.rpc_url;
             }
-            layout::run(cmd).await?;
+            layout::run(cmd, view).await?;
         }
 
         Subcommands::Dump(mut cmd) => {
