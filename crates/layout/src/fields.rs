@@ -234,7 +234,7 @@ impl Fields {
     }
 
     fn entry(&mut self, slot: Slots) -> &mut Slot {
-        if slot.count == 1 {
+        if slot.is_single() {
             self.slots.entry(slot.start).or_insert_with(|| {
                 self.array_roots.insert(array_base(slot.start), slot.start);
                 Slot::default()
