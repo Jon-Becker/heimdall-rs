@@ -1,9 +1,10 @@
+use crate::{FieldLayout, SlotEvidence};
 use alloy::primitives::{Selector, B256, U256};
 use clap::Parser;
 use derive_builder::Builder;
 use heimdall_config::parse_url_arg;
 use serde::Serialize;
-use std::{collections::BTreeSet, fmt};
+use std::{borrow::Borrow, collections::BTreeSet, fmt};
 
 /// Arguments for storage layout inference.
 #[derive(Debug, Clone, Parser, Builder)]
@@ -110,16 +111,20 @@ impl StorageVariable {
     }
 }
 
-impl fmt::Display for LayoutResult {
+struct Table<'a, T>(&'a [T]);
+
+impl<T: Borrow<StorageVariable>> fmt::Display for Table<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(last) = self.variables.last() {
+        if let Some(last) = self.0.last() {
+            let last = last.borrow();
             let slot_width = (U256::from_be_bytes(last.slot.0).bit_len().div_ceil(4) + 2).max(4);
             writeln!(
                 f,
                 "{:<slot_width$}  OFFSET  WIDTH  {:<13}  {:<10}  SELECTOR",
                 "SLOT", "KIND", "ACCESS"
             )?;
-            for v in &self.variables {
+            for variable in self.0 {
+                let v = variable.borrow();
                 let slot = format!("{:#x}", U256::from_be_bytes(v.slot.0));
                 let mut selectors = v.readers.union(&v.writers);
                 let first = selectors.next();
@@ -141,16 +146,65 @@ impl fmt::Display for LayoutResult {
         } else {
             writeln!(f, "No persistent storage fields resolved.")?;
         }
-        if !self.unresolved.is_empty() {
-            write!(f, "Unresolved instructions")?;
-            for pc in &self.unresolved {
-                write!(f, " {pc:#x}")?;
-            }
-            writeln!(f)?;
-        }
-        if self.truncated {
-            writeln!(f, "Analysis truncated. Results may be incomplete.")?;
-        }
         Ok(())
+    }
+}
+
+fn write_diagnostics(
+    f: &mut fmt::Formatter<'_>,
+    unresolved: &BTreeSet<usize>,
+    truncated: bool,
+) -> fmt::Result {
+    if !unresolved.is_empty() {
+        write!(f, "Unresolved instructions")?;
+        for pc in unresolved {
+            write!(f, " {pc:#x}")?;
+        }
+        writeln!(f)?;
+    }
+    if truncated {
+        writeln!(f, "Analysis truncated. Results may be incomplete.")?;
+    }
+    Ok(())
+}
+
+impl fmt::Display for LayoutResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Table(&self.variables).fmt(f)?;
+        write_diagnostics(f, &self.unresolved, self.truncated)
+    }
+}
+
+impl fmt::Display for FieldLayout<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.variables.is_empty() && !self.auxiliary.is_empty() {
+            writeln!(f, "No likely declared fields.")?;
+        } else {
+            Table(&self.variables).fmt(f)?;
+        }
+        if !self.auxiliary.is_empty() {
+            writeln!(f, "\nLikely auxiliary storage")?;
+            Table(&self.auxiliary).fmt(f)?;
+        }
+        if !self.slot_roles.is_empty() {
+            writeln!(f, "\nSlot roles")?;
+            for role in &self.slot_roles {
+                writeln!(f, "{}  {} ({})", role.slot, role.role, role.evidence)?;
+            }
+        }
+        write_diagnostics(f, self.unresolved, self.truncated)
+    }
+}
+
+impl fmt::Display for SlotEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::KnownProxyWord => "known proxy word",
+            Self::EachKnownWriterAlsoReads => "every known writer also reads",
+            Self::SharesInitializerWriter => "shares a writer with Initializable",
+            Self::SeparateWriter => "a writer has no observed read",
+            Self::IncompleteEvidence => "incomplete evidence",
+            Self::PossibleNamespacedStorage => "possible namespaced storage",
+        })
     }
 }
