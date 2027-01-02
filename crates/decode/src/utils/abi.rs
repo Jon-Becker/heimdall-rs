@@ -59,6 +59,9 @@ pub(crate) fn try_decode(
     Ok((result, params))
 }
 
+// Match Alloy's default nesting limit while bounding the speculative walk independently.
+const MAX_INFERENCE_DEPTH: u8 = 16;
+
 /// Limits work across all dynamic parameter guesses in a single raw decode.
 pub(crate) struct DynamicParameterInference {
     speculative: Probe,
@@ -156,9 +159,7 @@ fn infer_dynamic_parameter(
     // Each disjoint array or packed payload consumes its own portion of calldata.
     // Overlapping guesses spend the same allowance on every visit.
     probe.remaining = probe.remaining.and_then(|words| words.checked_sub(payload_words));
-    // alloy-sol-types exposes the same limit as u8 in 1.6 and usize in 1.8.
-    let limit = alloy::sol_types::abi::RECURSION_LIMIT;
-    if usize::from(depth) >= limit as _ || probe.remaining.is_none() {
+    if depth >= MAX_INFERENCE_DEPTH || probe.remaining.is_none() {
         probe.remaining = None;
         return Ok(None);
     }
