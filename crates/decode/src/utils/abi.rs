@@ -59,6 +59,9 @@ pub(crate) fn try_decode(
     Ok((result, params))
 }
 
+// Match Alloy's default nesting limit while bounding the speculative walk independently.
+const MAX_INFERENCE_DEPTH: u8 = 16;
+
 /// Limits work across all dynamic parameter guesses in a single raw decode.
 pub(crate) struct DynamicParameterInference {
     speculative: Probe,
@@ -156,7 +159,7 @@ fn infer_dynamic_parameter(
     // Each disjoint array or packed payload consumes its own portion of calldata.
     // Overlapping guesses spend the same allowance on every visit.
     probe.remaining = probe.remaining.and_then(|words| words.checked_sub(payload_words));
-    if depth >= alloy::sol_types::abi::RECURSION_LIMIT || probe.remaining.is_none() {
+    if depth >= MAX_INFERENCE_DEPTH || probe.remaining.is_none() {
         probe.remaining = None;
         return Ok(None);
     }
@@ -484,6 +487,17 @@ mod tests {
     use heimdall_common::utils::strings::decode_hex;
 
     use super::*;
+
+    #[test]
+    fn dynamic_inference_stops_at_the_recursion_limit() {
+        // A one-element array is valid at the last permitted depth.
+        let words = [32u8, 1, 7].map(|word| U256::from(word).to_be_bytes::<32>().to_vec());
+        let mut probe = Probe { remaining: Some(words.len()), require_tail_offsets: false };
+
+        assert!(infer_dynamic_parameter(0, &words, &mut probe, 15).unwrap().is_some());
+        assert!(infer_dynamic_parameter(0, &words, &mut probe, 16).unwrap().is_none());
+        assert!(probe.remaining.is_none());
+    }
 
     #[test]
     fn test_detect_abi_encoded_parameters_nominal() {
